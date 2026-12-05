@@ -1,0 +1,105 @@
+// Loads mods/tab-steward/main.js against stub "gpui-kit", "gpui-base" and "herdr"
+// modules to check the view wiring without a Herdr window.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+
+const STUBS = {
+  "gpui-kit": `
+    const mk = (kind) => { const el = { kind, texts: [], ids: [], kids: [], clicks: {} };
+      const p = new Proxy(el, { get(t, k) {
+        if (k in t) return t[k];
+        if (k === "child") return (c) => { if (typeof c === "string") t.texts.push(c); else t.kids.push(c); return p; };
+        if (k === "children") return (cs) => { for (const c of cs) t.kids.push(c); return p; };
+        if (k === "id") return (i) => { t.ids.push(i); t.lastId = i; return p; };
+        if (k === "on_click") return (f) => { t.clicks[t.lastId] = f; return p; };
+        if (k === "when") return (c, f) => (c ? f(p) : p);
+        if (k === "hover") return () => p;
+        return () => p; } });
+      return p; };
+    export const div = () => mk("div");
+    export class View {}
+    globalThis.__mk = mk;`,
+  "gpui-base": `export const v_flex = () => globalThis.__mk("v"); export const h_flex = () => globalThis.__mk("h");`,
+  "herdr": `
+    const h = () => globalThis.__herdr;
+    export const checking = () => h().checking;
+    export const appHome = () => "/synthetic-home";
+    export const readTextFile = async () => { throw new Error("none"); };
+    export const writeTextFile = async (...a) => { h().writes.push(a[0]); };
+    export const hc = async () => ({ code: 1, stdout: "", stderr: "" });
+    export const exec = async () => ({ code: 3, stdout: "", stderr: "" });
+    export const run = async (...a) => { h().runs.push(a); };
+    export const spaces = () => []; export const panes = () => []; export const agents = () => [];
+    export const terminals = () => []; export const focused = () => null; export const machines = () => [];
+    export const theme = () => new Proxy({}, { get: (_t, k) => "#" + String(k) });`,
+};
+
+registerHooks({
+  resolve(spec, ctx, next) {
+    if (spec in STUBS) return { url: `stub:${spec}`, shortCircuit: true };
+    return next(spec, ctx);
+  },
+  load(url, ctx, next) {
+    if (url.startsWith("stub:")) return { format: "module", source: STUBS[url.slice(5)], shortCircuit: true };
+    return next(url, ctx);
+  },
+});
+
+globalThis.localStorage = { m: new Map(), getItem(k) { return this.m.get(k) ?? null; }, setItem(k, v) { this.m.set(k, v); } };
+
+function texts(el, out = []) {
+  out.push(...el.texts);
+  for (const k of el.kids) texts(k, out);
+  return out;
+}
+function ids(el, out = []) {
+  out.push(...el.ids);
+  for (const k of el.kids) ids(k, out);
+  return out;
+}
+function fakeCx(log) {
+  return {
+    timer: { every: (ms) => log.push(["timer", ms]) },
+    spawn: (f) => { log.push(["spawn"]); return f(fakeCx(log)); },
+    notify: () => log.push(["notify"]),
+  };
+}
+
+test("check mode: renders, starts no timer, scans and writes nothing", async () => {
+  globalThis.__herdr = { checking: true, writes: [], runs: [] };
+  const { default: TabSteward } = await import("../mods/tab-steward/main.js?check");
+  const v = new TabSteward();
+  const log = [];
+  v.init({}, fakeCx(log));
+  assert.deepEqual(log, []);
+  const tree = v.render(fakeCx(log));
+  const all = texts(tree).join("|");
+  assert.match(all, /Tab Steward/);
+  assert.match(all, /Check mode/);
+  assert.match(all, /Report-only/);
+  assert.match(all, /Not proof/);
+  assert.deepEqual(globalThis.__herdr.writes, []);
+  assert.deepEqual(globalThis.__herdr.runs, []);
+});
+
+test("live mode: ~60s timer, report-only shows candidates without action controls", async () => {
+  globalThis.__herdr = { checking: false, writes: [], runs: [] };
+  const { default: TabSteward } = await import("../mods/tab-steward/main.js?live");
+  const v = new TabSteward();
+  const log = [];
+  v.init({ idleHours: 1 }, fakeCx(log));
+  assert.deepEqual(log.find((e) => e[0] === "timer"), ["timer", 60000]);
+  assert.equal(v.threshold, 72 * 3600 * 1000, "idleHours cannot lower the threshold");
+  await new Promise((r) => setImmediate(r));
+  v.result = { rows: [{ id: "tA", name: "n", spaceName: "s", candidate: true, idleMs: 73 * 3600e3, protections: [], kind: "shell", closeBlockers: [], settled: false }], saved: true };
+  v.busy = false;
+  let tree = v.render(fakeCx(log));
+  assert.ok(!ids(tree).some((i) => /^(show|settle|close|confirm)-/.test(i)));
+  assert.match(texts(tree).join("|"), /plain shell · may close/);
+  v.actions = true;
+  tree = v.render(fakeCx(log));
+  const all = ids(tree);
+  assert.ok(all.includes("settle-tA") && all.includes("close-tA") && !all.includes("confirm-tA"));
+  assert.deepEqual(globalThis.__herdr.runs, []);
+});
