@@ -42,6 +42,8 @@ export function world() {
       rich("t9", 109, "zsh", { "herdr.space": "s1", "herdr.tab": "tX" }),
     ],
     screens: { t1: "SECRET-OUTPUT line\nuser@box:~$ ", t2: "agent text", t9: "x$ " },
+    children: { 101: false, 102: false, 109: false }, // pgrep -P: false -> exit 1, true -> exit 0, else exit 3
+    applyClose: true, // whether a tab.close actually removes the tab (false: an ambiguous outcome)
     getFails: new Set(),
     remoteGet: false,
     hcFails: false,
@@ -52,7 +54,7 @@ export function world() {
 export { rich };
 
 export function fakeApi(w, { files = new Map() } = {}) {
-  const calls = { run: [], hc: [], writes: [] };
+  const calls = { run: [], hc: [], exec: [], writes: [] };
   const clone = (v) => JSON.parse(JSON.stringify(v));
   const api = {
     calls, files,
@@ -84,7 +86,23 @@ export function fakeApi(w, { files = new Map() } = {}) {
       }
       return { code: 2, stdout: "", stderr: "unexpected" };
     },
-    run: async (name, args) => { calls.run.push([name, clone(args)]); return { ok: true }; },
+    exec: async (cmd, args) => {
+      calls.exec.push([cmd, ...args]);
+      if (cmd !== "pgrep" || args[0] !== "-P") return { code: 127, stdout: "", stderr: "" };
+      const k = w.children[args[1]];
+      return k === true ? { code: 0, stdout: "4242\n", stderr: "" } : k === false ? { code: 1, stdout: "", stderr: "" } : { code: 3, stdout: "", stderr: "" };
+    },
+    run: async (name, args) => {
+      calls.run.push([name, clone(args)]);
+      if (name === "tab.close" && w.applyClose) {
+        const gone = w.panes.filter((p) => p.tab === args.id).map((p) => p.terminal);
+        for (const s of w.spaces) s.tabs = s.tabs.filter((t) => t.id !== args.id);
+        w.panes = w.panes.filter((p) => p.tab !== args.id);
+        w.terminals = w.terminals.filter((t) => !gone.includes(t.address));
+        w.core = w.core.filter((t) => !gone.includes(t.address));
+      }
+      return { ok: true };
+    },
     readTextFile: async (path) => {
       if (!files.has(path)) throw new Error("ENOENT");
       return files.get(path);

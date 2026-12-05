@@ -1,11 +1,14 @@
 # Tab Steward
 
-A small Herdr Desktop mod that watches your tabs and lists the ones that
-have sat untouched for at least **72 hours of continuous observation**. It
-is report-only by default. From its panel you can opt in to **settling**
-idle tabs, either one at a time or automatically, at most one per pass.
-Settling hides a tab on this screen and keeps its programs running. Tab
-Steward never closes tabs, never ends sessions and never sends input.
+A small Herdr Desktop mod that watches your tabs and lists the ones nothing
+observable has happened in for a while. The default is **one week (168 h) of
+continuous observation**, configurable from 1 hour to 30 days. It is
+report-only by default.
+
+You can opt in to two kinds of action:
+
+- **Settle** idle tabs, by hand or automatically. Settling hides a tab and keeps it running.
+- **Auto-close** a narrow class of local shells that *you* have explicitly marked as disposable. This is a separate, two-step opt-in, never part of the mode cycle.
 
 ![Tab Steward](preview.png)
 
@@ -21,116 +24,173 @@ Copy `mods/tab-steward/` to `~/.config/herdr-app/mods/tab-steward/`, then run:
 herdr-app check ~/.config/herdr-app/mods/tab-steward
 ```
 
-The panel docks on the right (300 px). This mod **runs `hc`**, read-only:
+The panel docks on the right (300 px). The mod **runs programs**, all read-only:
 
 - `hc ls --json` and `hc get <address> --json` for every terminal (4 at a time)
 - `hc read <address> --lines 40` for every pane terminal (at most 96 per pass)
+- `pgrep -P <pid>`, only for terminals you designated as disposable, with its output discarded
 
-It writes only its own state file, `mods/tab-steward/.state.json`. It makes
-no network calls.
+It writes only its own state files under `mods/tab-steward/`. It makes no
+network calls.
+
+## Configuration (props)
+
+Set these as the mod's `props` where your layout places it. Every prop is
+optional.
+
+| Prop | Default | Meaning |
+|---|---|---|
+| `idleHours` | `168` | The observed-idle threshold. Clamped to 1–720. Anything that isn't a finite number means 168. |
+| `allowClose` | `false` | Must be exactly `true` before auto-close can even be armed in the panel. |
+| `canary` | `false` | Exactly `true`: a forced report-only install (see below). Overrides everything else. |
+| `canaryIdleHours` | `1` | The threshold used only in canary mode, so candidates show up quickly during a short rollout. Clamped to 1–720. |
+
+**Why a week by default.** Desktop Safari can close tabs after one day, one
+week or one month ([Apple: Safari tabs](https://support.apple.com/guide/safari/tabs-ibrw1045/mac)).
+Terminal sessions hold running processes and unsaved shell state, which are
+more fragile than web pages, so the middle option is the default.
 
 ## Modes
 
-The button in the header cycles through three modes, and the choice is kept
-in `localStorage`:
+The header button cycles **Report-only** (the default) → **Manual settle** →
+**Auto-settle**. The choice is kept in `localStorage`. None of these modes
+closes anything.
 
 | Mode | What it does |
 |---|---|
-| **Report-only** (default) | Lists candidates. No buttons, no commands. |
-| **Manual settle** | Adds **Show** (`tab.select`) and **Settle** (`tab.settle {id}`) to each row. Settle appears only on actionable rows. |
-| **Auto-settle** | Same as Manual. In addition, each pass may settle **at most one** tab: the actionable one that has been idle longest. |
+| Report-only | Lists candidates. No buttons, no commands. |
+| Manual settle | Adds **Show** (`tab.select`) and **Settle** (`tab.settle {id}`) to actionable rows. |
+| Auto-settle | Same as Manual, plus at most one settle per pass: the actionable tab that has been idle longest. |
 
-Every settle, manual or automatic, runs only at the end of a fresh pass, and
-only when all of these hold:
+**Auto-close** is separate. It appears only with `allowClose: true`. To arm
+it, click "Auto-close: off", then "Confirm: auto-close designated idle
+shells" within 20 s. One click disarms it. Each pass takes at most one
+action in total, and a close comes before an auto-settle.
 
-- the pass's own observation was saved with compare-and-swap (a lost CAS means no action)
-- the tab is still an actionable candidate in that pass
-- the mode still allows it (switching to Report-only mid-pass stops the action)
-- a fresh local `hc ls` plus `hc get` for every row matches what the pass read:
-  - the exact same set of rows
-  - each row's detail status, pin label, parent, `herdr.tab` label and state
-  - the target's own terminals' pid, foreground, creation time, status and turn
+## Auto-close: what qualifies
 
-  A Core-only pin, a new descendant, a late tab label, or any missing or inconsistent record refuses the action.
-- the state file still holds exactly what this pass saved, so no concurrent invalidation happened
-- the pass, including these checks, is still within 30 s of its start
-- last, with no await in between, the App's full tab roster, every pin, focus and the chosen tab's panes, agents and terminals still match what the pass read
+Auto-close only ever closes a tab you marked yourself. Mark the shell's
+terminal with two **Core labels**:
 
-The command targets the exact tab id.
+```sh
+hc label t7 herdr.disposable=1 'herdr.disposable.prompt=you@host:~$'
+```
+
+- `herdr.disposable` must be exactly `1`. No other value counts, and App-only labels don't count.
+- `herdr.disposable.prompt` is the exact text of your prompt line when nothing is typed. Trailing spaces are ignored. It is your positive proof of "no draft". A line that merely ends in `$`, `#` or `>` proves nothing, so the mod never guesses.
+
+The tab is closed only when **every** one of these gates holds:
+
+1. It is an idle candidate under the normal rules below, *and* auto-close has been **armed** for a full threshold while every gate held. Arming never spends idle time observed earlier. Disarming, or any gate failing, restarts this close clock. Narrowing `idleHours` restarts every clock.
+2. It is local, with a single terminal pane, no mod panes, and no other terminals labelled for the tab.
+3. It has no sub-agent descendants and no unknown parents.
+4. It is neither the space's last tab nor its last unsettled tab. The count uses the full roster, settled tabs included.
+5. It is not pinned: no `herdr.pinned` label, even empty, in the App or in Core, and no `agents().pinned`.
+6. The root process is live, never reported an agent status, has no parent terminal, and *is* the foreground process.
+7. The foreground process name is a known interactive shell, and `argv[0]` agrees with it exactly (`-bash` and `/bin/bash` both count as `bash`).
+8. `pgrep -P <root pid>` exits 1, meaning no children. Exit 0, a timeout or any error blocks the close.
+9. The last non-blank screen line equals your declared prompt, and the screen-plus-history hash is unchanged.
+
+At the moment of acting, the mod re-proves everything from fresh reads, not
+from the snapshot:
+
+- a fresh local `hc ls`, plus `hc get` for every row, matches the pass exactly: rows, pins, parents, labels, argv and process identity
+- the root gate is checked again
+- a fresh screen read must match both the hash and the prompt
+- a fresh `pgrep` must exit 1
+- the state file is unchanged since this pass saved it (CAS)
+- the pass is still under 30 s old
+- auto-close is still armed
+- with no await before the command, the App roster, pins, focus and the tab are unchanged, and another tab (and another unsettled tab) still exists
+
+Then it runs `run("tab.close", { id })` on the exact tab id, without
+`confirmed`. Afterwards it checks that the tab id is gone from `spaces()`
+and the terminal is no longer live. An unverified or failed close is
+reported and **never retried** by that copy. The mod never uses `hc kill`,
+`space.close`, signals or input.
+
+### What this can't establish
+
+These limits are why closing is opt-in, per terminal.
+
+- Herdr has no trusted input telemetry. Typing that leaves the screen exactly as it was (typed and then erased) can't be seen. Neither can reading without scrolling, or activity on another client between samples.
+- `pgrep -P` sees direct children only. It misses processes that were disowned, double-forked or started through `setsid`.
+- The prompt proof is only as good as the prompt you declare. A prompt that includes a clock or changing text never matches, and that is safe. A multi-line prompt has to be declared by its last line.
+- Remote tabs are never closed: `hc ls` is local, so a remote inventory can't be verified.
 
 ## What counts as idle
 
 The mod takes a sample about every 60 s. Each sample is credited to the
-moment the pass *started*. A tab's clock starts at the first successful
-sample. Old Herdr timestamps (`changed_at`, `since`, `status_ms`,
-`created_ms`) only tell it whether something changed. They never count
-toward the 72 hours.
+start of its pass. Old Herdr timestamps never count toward the threshold.
 
 The clock restarts when any of these happens:
 
 - the tab is focused, or shown in the active space
-- an agent or terminal is `working`, `blocked`, `done` or reports an unknown status
-- something the platform can observe changes:
+- an agent or terminal is `working`, `blocked`, `done`, `error`, or reports any other status
+- something observable changes:
   - an agent's `seq`/`since`, or a terminal's `status_ms`/`turn`
   - pane layout, terminals, creation times, pid or foreground process
-  - the pin set or descendant set
-  - the opaque fingerprint of the screen plus its last 40 lines of history, for every pane terminal, agents included
-- a screen can't be read, or the details for a terminal contradict each other (a different address, or App and core disagreeing about its tab)
-- the gap between saved samples exceeds **150 s** (about 2.5 scans), or the state file is malformed or unreadable
-- a pass **fails**: Herdr data is unavailable, the clock runs backwards, or the pass takes over 30 s. The next good pass restarts every clock, even if it comes within 150 s. The copy that owns the lease clears continuity on disk (CAS on the text it read). It also remembers the failure in memory, in case that write fails.
-- the machine layout is not `ready`, or the pane count disagrees with the roster
+  - pins, descendants, children or the prompt match (for designated shells)
+  - the opaque fingerprint of each pane terminal's screen plus its last 40 history lines, agents included
+- a screen can't be read, or details are inconsistent
+- the gap between saved samples exceeds **150 s**, or the state file is malformed
+- a pass fails (data unavailable, clock running backwards, or a pass over 30 s). The next good pass restarts every clock, even within 150 s.
 
-**Storage errors and crashes.** Continuity lives in the last state the mod
-saved successfully. A pass that observes fine but can't save leaves the
-earlier saved sample in place. The next pass is still measured against it,
-so a 150 s gap rule applies across the unsaved pass. If the app crashes or
-restarts, the in-memory failure flag is lost. A new copy that starts within
-150 s of the last *saved* sample continues that tab's clock. So does one
-that starts after a failed pass whose clearing write also failed. Later than
-150 s, every clock restarts. Up to 150 s between samples is accepted as
-observed time, by design.
+**Protected (never a candidate):** pinned tabs, the last tab or last
+unsettled tab of a space, tabs with descendants or unknown parents.
+**Review-only (listed, never acted on):** remote tabs, and every tab on a
+machine where any terminal lacks complete, consistent `hc get` details.
 
-The 72-hour minimum is fixed. The `idleHours` prop can raise it but never
-lower it.
+**Storage errors and crashes.** Continuity lives in the last successfully
+saved sample. A pass that can't save leaves the earlier sample in place.
+After a crash, a new copy that starts within 150 s of the last *saved*
+sample continues the clocks; later than that, every clock restarts. Up to
+150 s between samples is accepted as observed time.
 
-> **Sampled is not proven.** Herdr has no trusted input telemetry. A draft
-> typed into a prompt with no visible change, or reading without scrolling,
-> is invisible to it. Treat a candidate as "nothing observable happened",
-> not "nobody touched it". This is why the mod only settles, and settling
-> keeps everything running.
+> **Sampled is not proven.** A candidate means "nothing observable
+> happened", not "nobody touched it".
 
-## Protections (never a candidate)
+## Canary: forced report-only rollout
 
-- **Pinned.** The core label `herdr.pinned` protects a tab when it is present, even with an empty value. The mod reads it from `hc get` and from the App. `agents().pinned` is a second, independent source.
-- **Last tab, last visible tab.** A space with one tab is protected, and so is the only unsettled tab when every other tab is settled. The count is the full roster from `spaces()`, settled tabs included.
-- **Descendants.** A tab is skipped when any of its terminals has sub-agents (from `parent` in `hc get`, or extra terminals labelled for the tab), or when a parent can't be found.
+`props: { "canary": true }` makes an install that **cannot act**:
 
-## Review-only (listed, never acted on)
+- stored modes, `allowClose` and the close arm are all ignored
+- the panel shows no action buttons, and clicks start nothing
+- `pass()` refuses every action with `canary`
 
-- **Remote tabs.** `hc ls` is local, so the mod can't verify a remote machine's inventory.
-- **Missing details.** `hc get` failed, or its details lack `pid`, `labels`, `parent`, `created_ms`, `state` or a live `foreground`. Then the mod can't know pins or descendants. If even one local terminal is like this, *every* local tab is review-only.
+It samples like a normal install, but into **separate files**, so a
+discarded dry run never primes a live close:
 
-## What Herdr can and can't establish
+- state: `<appHome>/mods/tab-steward/.canary-state.json`
+- proof: `<appHome>/mods/tab-steward/.canary.json`
 
-Herdr and core **can** report:
+The proof is a small JSON object, saved with compare-and-swap, holding only
+bounded non-negative integers and epoch-millisecond times:
 
-- the roster, panes, terminal ids and labels
-- parentage, agent status and sequence numbers
-- the root process and the foreground process group
-- the screen and its history
+- `firstPass` and `lastPass`: the first and last successful report-only pass
+- `passes`, `savedPasses`, `unsavedPasses`, `failedPasses`, `slowPasses`, `clockBackwardPasses`
+- `gapsOverLimit` (sampling gaps over 150 s) and `maxGapMs`
+- `observations`: tab samples in total
+- cumulative counts: `protectedObservations`, `reviewOnlyObservations` (unknown or unverifiable), `resetObservations` (skipped or restarted), `candidateObservations`, `settleEligibleObservations`, `closeGateObservations`
+- `last`, the same counts from the latest pass
+- `maxCandidates`, `thresholdMs`, and `actionAttempts`, which is always 0
 
-They **can't** tell the mod:
+It holds no names, labels, paths, ids or screen text.
 
-- about unsent drafts or reading
-- whether you read the tab on another client
-- whether a remote machine's inventory is complete
+**Reading it honestly.** `lastPass - firstPass` is wall time, not observed
+time. App sleep, quitting, a closed panel or a hidden layout all stop
+sampling. They show up as `gapsOverLimit` and `maxGapMs`, not as an error.
+A rolling multi-day validation should be monitored from outside the mod.
+Passing a canary does **not** enable auto-close; that still needs
+`allowClose` and the in-panel arm.
 
 ## Privacy
 
-The state file holds tab ids, terminal addresses, timestamps and salted,
-non-cryptographic opaque hashes. It holds no names, folders, commands,
-screen text or status messages. Screen text is hashed as soon as it arrives
-and then dropped. Log lines contain only a tab id and a reason code.
+State files hold tab ids, terminal addresses, timestamps and salted,
+non-cryptographic opaque hashes. They hold no names, folders, commands,
+labels, prompts, screen text or status messages. Screen text is reduced to a
+hash, plus a yes/no prompt match for designated shells, and then dropped.
+Logs hold an action, a tab id and a reason code.
 
 ## Tests
 
@@ -138,17 +198,14 @@ and then dropped. Log lines contain only a tab id and a reason code.
 node --test tests/
 ```
 
-The tests run against a synthetic Herdr that matches the real split between
-a bare `hc ls` and a rich `hc get`. They use a fake clock and cover:
+The tests run against a synthetic Herdr (bare `hc ls`, rich `hc get`, fake
+`pgrep`) with a fake clock. They cover:
 
-- 72 h − 1 ms against exactly 72 h, and a full 4320-scan run at a 60 s cadence
-- stale timestamps, gaps, missed and slow passes, and a clock going backwards
-- missing, partial and inconsistent `hc get` details
-- pins and descendants visible only via `hc get`
-- input/output fingerprint changes, last and last-visible tab, and remote tabs
-- manual and automatic settle (at most one per pass)
-- refusal on drift during awaited queries, on a lost CAS and on a stale observation
-- refusal when a Core-only pin, descendant, late label or process change happens while the App view stays the same, with an unrelated-churn positive control
-- a failed intervening pass restarting clocks, and a mode switch during an in-flight pass
-- a source check that no destructive command exists
-- a smoke test of `main.js` with stubbed `gpui-kit`/`herdr` modules
+- the 168 h default boundary and the threshold bounds
+- stale timestamps, gaps and failed passes
+- pins (App and Core), descendants, last and last-visible tabs
+- every close gate, and every fresh-proof refusal after the save
+- ambiguous closes that are never retried
+- arming that doesn't spend prior history, disarming, and threshold narrowing
+- the canary never acting, its separate state, and its proof counters
+- a source check that `tab.close` has exactly one call site

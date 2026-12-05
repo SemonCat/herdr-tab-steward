@@ -2,13 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  MIN_IDLE_MS, MAX_GAP_MS, MAX_PASS_MS, SCAN_MS, HOUR, idleThreshold, parseState, serializeState,
+  DEFAULT_IDLE_MS, MAX_GAP_MS, MAX_PASS_MS, SCAN_MS, HOUR, idleThreshold, idleHoursToMs, parseState, serializeState,
   freshState, observe,
 } from "../mods/tab-steward/policy.js";
-import { pass, STATE_FILE } from "../mods/tab-steward/adapter.js";
+import { pass as realPass, STATE_FILE } from "../mods/tab-steward/adapter.js";
 import { T0, world, fakeApi, rich } from "./fake-herdr.js";
 
 const PATH = `/synthetic-home/${STATE_FILE}`;
+// Most tests use a 1h threshold to stay fast; the default (168h) is tested on its own.
+const TH = HOUR;
+const pass = (api, o) => realPass(api, { thresholdMs: TH, ...o });
 const OWNER = "copy-test";
 
 async function scanAt(api, now, extra = {}) {
@@ -25,37 +28,59 @@ async function aged(mutateWorld) {
   const w = world();
   if (mutateWorld) mutateWorld(w);
   const api = fakeApi(w);
-  await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
-  return { w, api, now: T0 + MIN_IDLE_MS + SCAN_MS };
+  await scanRange(api, T0, T0 + TH, MAX_GAP_MS);
+  return { w, api, now: T0 + TH + SCAN_MS };
 }
 
 // ---------- threshold ----------
 
-test("72h minimum cannot be lowered, only raised", () => {
-  assert.equal(MIN_IDLE_MS, 72 * HOUR);
-  for (const v of [1 * HOUR, 0, -5, "nonsense"]) assert.equal(idleThreshold(v), MIN_IDLE_MS);
-  assert.equal(idleThreshold(96 * HOUR), 96 * HOUR);
+test("idle threshold: default 168h, configurable within 1h..720h, invalid values rejected", () => {
+  assert.equal(DEFAULT_IDLE_MS, 168 * HOUR);
+  assert.equal(idleHoursToMs(undefined), 168 * HOUR);
+  assert.equal(idleHoursToMs(null), 168 * HOUR);
+  assert.equal(idleHoursToMs("nonsense"), 168 * HOUR);
+  assert.equal(idleHoursToMs(NaN), 168 * HOUR);
+  assert.equal(idleHoursToMs(Infinity), 168 * HOUR);
+  assert.equal(idleHoursToMs(1), HOUR);
+  assert.equal(idleHoursToMs(0.01), HOUR);
+  assert.equal(idleHoursToMs(-5), HOUR);
+  assert.equal(idleHoursToMs(24), 24 * HOUR);
+  assert.equal(idleHoursToMs("72"), 72 * HOUR);
+  assert.equal(idleHoursToMs(10000), 720 * HOUR);
+  assert.equal(idleThreshold(undefined), 168 * HOUR);
+  assert.equal(idleThreshold(1), HOUR);
 });
 
-test("fake clock: 72h minus 1ms is not a candidate, exactly 72h is", async () => {
+test("default threshold boundary: 168h minus 1ms is not a candidate, exactly 168h is", async () => {
   const api = fakeApi(world());
-  let last = await scanRange(api, T0, T0 + MIN_IDLE_MS - MAX_GAP_MS, MAX_GAP_MS);
+  const P = (now) => realPass(api, { owner: OWNER, path: PATH, clock: () => now });
+  let last;
+  for (let now = T0; now <= T0 + DEFAULT_IDLE_MS - MAX_GAP_MS; now += MAX_GAP_MS) last = await P(now);
+  last = await P(T0 + DEFAULT_IDLE_MS - 1);
   assert.equal(row(last, "tA").candidate, false);
-  last = await scanAt(api, T0 + MIN_IDLE_MS - 1);
-  assert.equal(row(last, "tA").idleMs, MIN_IDLE_MS - 1);
+  last = await P(T0 + DEFAULT_IDLE_MS);
+  assert.equal(row(last, "tA").candidate, true);
+});
+
+test("fake clock (1h threshold): 1h minus 1ms is not a candidate, exactly 1h is", async () => {
+  const api = fakeApi(world());
+  let last = await scanRange(api, T0, T0 + TH - MAX_GAP_MS, MAX_GAP_MS);
   assert.equal(row(last, "tA").candidate, false);
-  last = await scanAt(api, T0 + MIN_IDLE_MS);
-  assert.equal(row(last, "tA").idleMs, MIN_IDLE_MS);
+  last = await scanAt(api, T0 + TH - 1);
+  assert.equal(row(last, "tA").idleMs, TH - 1);
+  assert.equal(row(last, "tA").candidate, false);
+  last = await scanAt(api, T0 + TH);
+  assert.equal(row(last, "tA").idleMs, TH);
   assert.equal(row(last, "tA").actionable, true);
   assert.equal(row(last, "tB").kind, "agent");
   assert.equal(row(last, "tB").actionable, true, "idle agents are settle candidates too");
   assert.equal(row(last, "tX").idleMs, 0, "the shown/focused tab never ages");
 });
 
-test("real 60s cadence over 72h reaches the threshold exactly at 4320 scans", async () => {
+test("real 60s cadence reaches a 1h threshold exactly at 60 scans", async () => {
   const api = fakeApi(world());
-  const r = await scanRange(api, T0, T0 + MIN_IDLE_MS, SCAN_MS);
-  assert.equal(row(r, "tA").idleMs, MIN_IDLE_MS);
+  const r = await scanRange(api, T0, T0 + TH, SCAN_MS);
+  assert.equal(row(r, "tA").idleMs, TH);
   assert.equal(row(r, "tA").candidate, true);
 });
 
@@ -66,7 +91,7 @@ test("binds bare `hc ls` to exact `hc get <address> --json` details", async () =
   const gets = api.calls.hc.filter((a) => a[0] === "get");
   assert.ok(gets.every((a) => a.length === 3 && a[2] === "--json"));
   assert.deepEqual([...new Set(gets.map((a) => a[1]))].sort(), ["t1", "t2", "t9"]);
-  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
+  const r = await scanAt(api, T0 + TH + SCAN_MS);
   assert.equal(row(r, "tA").actionable, true);
   assert.deepEqual(row(r, "tA").reviewOnly, []);
 });
@@ -83,8 +108,8 @@ test("a tab's own terminal without details: pin unknown, review-only, never sett
   const w = world();
   w.getFails.add("t1");
   const api = fakeApi(w);
-  await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
-  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS, { request: { tabId: "tA" } });
+  await scanRange(api, T0, T0 + TH, MAX_GAP_MS);
+  const r = await scanAt(api, T0 + TH + SCAN_MS, { request: { tabId: "tA" } });
   assert.ok(row(r, "tA").reviewOnly.includes("details-unavailable"));
   assert.equal(r.action.ok, false);
   assert.deepEqual(api.calls.run, []);
@@ -126,7 +151,7 @@ test("descendant known only from `hc get` parent protects the tab", async () => 
     w.core.push(rich("t7", 107, "node", {}, { parent: "t2" }));
     w.terminals.push({ address: "t7", labels: {}, state: "live" });
   });
-  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
+  const r = await scanAt(api, T0 + TH + SCAN_MS);
   assert.ok(row(r, "tB").protections.includes("has-descendants"));
   assert.equal(row(r, "tB").candidate, false);
 });
@@ -136,7 +161,7 @@ test("unknown parent protects", async () => {
     w.core.push(rich("t8", 108, "bash", { "herdr.tab": "tA" }, { parent: "t66" }));
     w.terminals.push({ address: "t8", labels: { "herdr.tab": "tA" }, state: "live" });
   });
-  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
+  const r = await scanAt(api, T0 + TH + SCAN_MS);
   assert.ok(row(r, "tA").protections.includes("parent-unknown"));
 });
 
@@ -151,7 +176,7 @@ test("App agents().pinned protects as a second source; unpinning restarts the cl
 
 // ---------- no credit for old timestamps, gaps, clock ----------
 
-test("old status timestamps are not credited toward 72h", async () => {
+test("old status timestamps are not credited toward the threshold", async () => {
   const w = world();
   const old = T0 - 30 * 24 * HOUR;
   w.spaces[0].tabs[0].changed_at = old;
@@ -323,7 +348,7 @@ test("last tab and last visible tab are protected; settled tabs count in the ros
     addSpace(w, "s3", [["tP", false], ["tQ", true], ["tR", true]]);
     addSpace(w, "s4", [["tU", false], ["tV", false], ["tW", true]]);
   });
-  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
+  const r = await scanAt(api, T0 + TH + SCAN_MS);
   assert.ok(row(r, "tS").protections.includes("last-tab"));
   assert.ok(row(r, "tP").protections.includes("last-visible-tab"));
   assert.equal(row(r, "tQ").candidate, true, "a settled tab beside a visible one may be listed");
@@ -355,12 +380,13 @@ test("state never contains screen text, status messages, names, folders or progr
   }
 });
 
-test("no destructive command exists in the mod", () => {
+test("only one destructive path: a single tab.close call site, never confirmed/kill/input/space.close", () => {
   for (const f of ["adapter.js", "main.js", "policy.js"]) {
     const src = readFileSync(new URL(`../mods/tab-steward/${f}`, import.meta.url), "utf8");
-    for (const bad of ["tab.close", "space.close", "terminal.kill", "pgrep", "\"kill\"", "\"send\"", "\"keys\"", "confirmed"]) {
+    for (const bad of ["space.close", "terminal.kill", "\"kill\"", "\"send\"", "\"keys\"", "confirmed", "signal"]) {
       assert.ok(!src.includes(bad), `${f} contains ${bad}`);
     }
+    assert.equal(src.split('"tab.close"').length - 1, f === "adapter.js" ? 1 : 0, `${f} tab.close call sites`);
   }
 });
 
@@ -391,8 +417,8 @@ test("auto-settle never touches review-only, protected or under-threshold tabs",
   const w = world();
   w.getFails.add("t9");
   const api = fakeApi(w);
-  await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
-  await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS, { autoSettle: true });
+  await scanRange(api, T0, T0 + TH, MAX_GAP_MS);
+  await scanAt(api, T0 + TH + SCAN_MS, { autoSettle: true });
   const b = fakeApi(world());
   await scanRange(b, T0, T0 + 10 * SCAN_MS);
   await scanAt(b, T0 + 11 * SCAN_MS, { autoSettle: true });
@@ -623,7 +649,7 @@ test("if clearing continuity on disk fails, the same copy still restarts; a fres
   api.spaces = realSpaces;
   // Documented limit: a restarted copy only sees the last saved sample and the 150 s rule.
   const crashed = await pass(api, { owner: OWNER, path: PATH, clock: () => now + SCAN_MS, memory: {}, write: false });
-  assert.ok(row(crashed, "tA").idleMs > MIN_IDLE_MS);
+  assert.ok(row(crashed, "tA").idleMs > TH);
   api.writeTextFile = realWrite;
   const r = await pass(api, { owner: OWNER, path: PATH, clock: () => now + SCAN_MS, memory });
   assert.equal(row(r, "tA").idleMs, 0);

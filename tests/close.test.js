@@ -1,0 +1,317 @@
+// Auto-close of designated disposable shells, and the forced report-only canary.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { MAX_GAP_MS, SCAN_MS, HOUR, parseState, promptMatches, programName } from "../mods/tab-steward/policy.js";
+import { pass, parseProof, STATE_FILE, CANARY_STATE_FILE, CANARY_PROOF_FILE } from "../mods/tab-steward/adapter.js";
+import { T0, world, fakeApi, rich } from "./fake-herdr.js";
+
+const PATH = `/synthetic-home/${STATE_FILE}`;
+const CPATH = `/synthetic-home/${CANARY_STATE_FILE}`;
+const PROOF = `/synthetic-home/${CANARY_PROOF_FILE}`;
+const OWNER = "copy-test";
+const TH = HOUR;
+const PROMPT = "user@box:~$";
+
+// tA becomes a designated disposable plain shell with an exact declared prompt.
+function designate(w) {
+  w.core[0].labels["herdr.disposable"] = "1";
+  w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  return w;
+}
+const at = (api, now, o = {}) => pass(api, { owner: OWNER, path: PATH, clock: () => now, thresholdMs: TH, ...o });
+async function run(api, from, to, o = {}, step = MAX_GAP_MS) {
+  let r;
+  for (let now = from; now <= to; now += step) r = await at(api, now, o);
+  return r;
+}
+const row = (r, id) => r.rows.find((x) => x.id === id);
+const closes = (api) => api.calls.run.filter((c) => c[0] === "tab.close");
+
+// Armed from the start; the last pass (at T0 + TH) is the one that may close.
+async function armedUntil(mutate, end = T0 + TH) {
+  const w = designate(world());
+  if (mutate) mutate(w);
+  const api = fakeApi(w);
+  const memory = {};
+  const r = await run(api, T0, end, { closeArmed: true, memory });
+  return { w, api, r, memory };
+}
+
+// ---------- helpers ----------
+
+test("prompt proof is exact, not 'ends with $'", () => {
+  assert.equal(promptMatches("out\nuser@box:~$ \n\n", PROMPT), true);
+  assert.equal(promptMatches("out\nuser@box:~$ ls", PROMPT), false, "a visible draft");
+  assert.equal(promptMatches("other@host:/tmp$", PROMPT), false, "another prompt ending in $");
+  assert.equal(promptMatches("user@box:~$", ""), false);
+  assert.equal(promptMatches("user@box:~$", null), false);
+  assert.equal(programName("-bash"), "bash");
+  assert.equal(programName("/usr/bin/zsh"), "zsh");
+});
+
+// ---------- positive path ----------
+
+test("a designated idle shell is closed by exact id after the threshold, verified, never confirmed", async () => {
+  const { api, r } = await armedUntil();
+  assert.deepEqual(closes(api), [["tab.close", { id: "tA" }]]);
+  assert.ok(!("confirmed" in closes(api)[0][1]));
+  assert.equal(r.action.kind, "close");
+  assert.equal(r.action.ok, true);
+  assert.equal(r.action.verified, true);
+  assert.ok(api.calls.exec.every((c) => c[0] === "pgrep" && c[1] === "-P"));
+  assert.equal(api.calls.run.length, 1, "one action per pass, nothing else ran");
+});
+
+test("boundary: armed close clock at threshold minus one pass does not close; at threshold it does", async () => {
+  const { api } = await armedUntil(null, T0 + TH - MAX_GAP_MS);
+  assert.deepEqual(closes(api), []);
+  const r = await at(api, T0 + TH, { closeArmed: true, memory: {} });
+  assert.equal(r.action?.kind, "close");
+  assert.deepEqual(closes(api).length, 1);
+});
+
+test("arming close never spends report-only history: a full threshold of armed time is needed", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  await run(api, T0, T0 + 5 * TH); // long report-only history
+  let r = await at(api, T0 + 5 * TH + SCAN_MS, { closeArmed: true });
+  assert.equal(row(r, "tA").candidate, true);
+  assert.equal(row(r, "tA").closeEligible, false);
+  assert.deepEqual(closes(api), []);
+  const start = T0 + 5 * TH + SCAN_MS;
+  r = await run(api, start + MAX_GAP_MS, start + TH - 1, { closeArmed: true });
+  assert.deepEqual(closes(api), []);
+  r = await at(api, start + TH, { closeArmed: true });
+  assert.equal(r.action.kind, "close");
+});
+
+test("disarming for one pass restarts the close clock", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  await run(api, T0, T0 + TH - 2 * MAX_GAP_MS, { closeArmed: true });
+  await at(api, T0 + TH - MAX_GAP_MS, { closeArmed: false });
+  const r = await run(api, T0 + TH, T0 + 2 * TH - MAX_GAP_MS, { closeArmed: true });
+  assert.ok(row(r, "tA").closeIdleMs < TH);
+  assert.deepEqual(closes(api), []);
+});
+
+test("narrowing the threshold resets all clocks; widening keeps them", async () => {
+  const api = fakeApi(designate(world()));
+  await run(api, T0, T0 + 3 * TH, { thresholdMs: 4 * TH });
+  let r = await at(api, T0 + 3 * TH + SCAN_MS, { thresholdMs: 8 * TH });
+  assert.equal(row(r, "tA").idleMs, 3 * TH + SCAN_MS);
+  r = await at(api, T0 + 3 * TH + 2 * SCAN_MS, { thresholdMs: TH });
+  assert.equal(r.globalReset, "threshold-narrowed");
+  assert.equal(row(r, "tA").idleMs, 0);
+});
+
+test("report-only (not armed) never closes or settles an eligible designated shell", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  const r = await run(api, T0, T0 + 3 * TH);
+  assert.deepEqual(row(r, "tA").closeBlockers, []);
+  assert.deepEqual(api.calls.run, []);
+  assert.ok(api.calls.writes.every((p) => p === PATH));
+});
+
+test("state and logs hold no prompt, screen text, labels or names", async () => {
+  const lines = [];
+  const { api } = await armedUntil();
+  await at(api, T0 + TH + SCAN_MS, { closeArmed: true, log: (l) => lines.push(l) });
+  const text = api.files.get(PATH);
+  for (const s of [PROMPT, "SECRET", "herdr.disposable", "shell-a", "bash", "/synthetic"]) {
+    assert.ok(!text.includes(s), `state leaks ${s}`);
+    assert.ok(!lines.join("\n").includes(s), `log leaks ${s}`);
+  }
+});
+
+// ---------- static gates (each must block) ----------
+
+const gates = [
+  ["no designation", (w) => { delete w.core[0].labels["herdr.disposable"]; }, "not-designated"],
+  ["designation value is not exactly 1", (w) => { w.core[0].labels["herdr.disposable"] = "true"; }, "not-designated"],
+  ["designation value with spaces", (w) => { w.core[0].labels["herdr.disposable"] = " 1"; }, "not-designated"],
+  ["designation only in App labels", (w) => { delete w.core[0].labels["herdr.disposable"]; w.terminals[0].labels["herdr.disposable"] = "1"; }, "not-designated"],
+  ["no declared prompt", (w) => { delete w.core[0].labels["herdr.disposable.prompt"]; }, "prompt-unproven"],
+  ["a visible draft", (w) => { w.screens.t1 += "rm -rf build"; }, "prompt-unproven"],
+  ["a different prompt that also ends in $", (w) => { w.screens.t1 = "other@host:/tmp$ "; }, "prompt-unproven"],
+  ["Core pin present but empty", (w) => { w.core[0].labels["herdr.pinned"] = ""; }, "pinned"],
+  ["App pin label", (w) => { w.terminals[0].labels["herdr.pinned"] = ""; }, "pinned"],
+  ["child processes", (w) => { w.children[101] = true; }, "child-processes"],
+  ["pgrep fails", (w) => { w.children[101] = undefined; }, "children-unknown"],
+  ["a foreground job", (w) => { w.core[0].foreground = { pid: 900, name: "sleep", argv: ["sleep"], cwd: "/synthetic" }; }, "foreground-job"],
+  ["argv0 disagrees with the process name", (w) => { w.core[0].argv = ["/usr/bin/python3"]; }, "not-a-plain-shell"],
+  ["not a shell", (w) => { w.core[0].foreground.name = "python3"; w.core[0].argv = ["python3"]; }, "not-a-plain-shell"],
+  ["reports a status", (w) => { w.core[0].reported = true; }, "agent"],
+  ["sub-agent descendant", (w) => { w.core.push(rich("t7", 107, "node", {}, { parent: "t1" })); w.terminals.push({ address: "t7", labels: {}, state: "live" }); }, "has-descendants"],
+  ["two panes", (w) => { w.spaces[0].tabs[0].panes = 2; w.panes.push({ pane: "pA2", tab: "tA", terminal: null }); }, "not-single-pane"],
+  ["last tab", (w) => { w.spaces[0].tabs = [w.spaces[0].tabs[0]]; w.focused.tab = null; }, "last-tab"],
+  ["last visible tab", (w) => { w.spaces[0].tabs[1].settled = true; w.spaces[0].tabs[2].settled = true; }, "last-visible-tab"],
+  ["unrelated Core record missing (parents unknown)", (w) => { w.getFails.add("t9"); }, "inventory-incomplete"],
+];
+for (const [name, mutate, why] of gates) {
+  test(`close gate: ${name} blocks (${why})`, async () => {
+    const { api, r } = await armedUntil(mutate, T0 + 2 * TH);
+    assert.deepEqual(closes(api), []);
+    assert.ok(row(r, "tA").closeBlockers.includes(why), `${row(r, "tA").closeBlockers}`);
+  });
+}
+
+test("close gate: an agent tab, even if labelled disposable, is never closed", async () => {
+  const { api, r } = await armedUntil((w) => { w.core[1].labels["herdr.disposable"] = "1"; w.core[1].labels["herdr.disposable.prompt"] = "x"; });
+  assert.ok(row(r, "tB").closeBlockers.includes("agent"));
+  assert.ok(closes(api).every((c) => c[1].id !== "tB"));
+});
+
+test("close gate: remote tabs stay report-only", async () => {
+  const { api, r } = await armedUntil((w) => {
+    w.machines.push({ name: "box", layout: "ready" });
+    w.remoteGet = true;
+    w.spaces.push({ id: "box/s1", name: "r", machine: "box", active: false, tabs: [
+      { id: "box/tR", name: "r1", active: true, panes: 1, settled: false, status: "idle", changed_at: 1 },
+      { id: "box/tR2", name: "r2", active: false, panes: 1, settled: false, status: "idle", changed_at: 1 },
+    ] });
+    w.panes.push({ pane: "box/p2", tab: "box/tR2", terminal: "box/t2" }, { pane: "box/p1", tab: "box/tR", terminal: "box/t1" });
+    w.terminals.push({ address: "box/t2", labels: { "herdr.tab": "tR2" }, state: "live" }, { address: "box/t1", labels: { "herdr.tab": "tR" }, state: "live" });
+    w.core.push(rich("box/t2", 502, "bash", { "herdr.tab": "tR2", "herdr.disposable": "1", "herdr.disposable.prompt": "$" }));
+    w.core.push(rich("box/t1", 501, "bash", { "herdr.tab": "tR" }));
+    w.screens["box/t2"] = "$";
+    w.screens["box/t1"] = "$";
+  });
+  assert.ok(row(r, "box/tR2").closeBlockers.includes("remote"));
+  assert.ok(closes(api).every((c) => !c[1].id.startsWith("box/")));
+});
+
+test("close gate: a root started by another terminal (has a parent) fails the fresh root gate", async () => {
+  const { api, r } = await armedUntil((w) => { w.core[0].parent = "t9"; });
+  assert.deepEqual(closes(api), []);
+  assert.equal(r.action.why, "root-gate");
+});
+
+// ---------- fresh proof at action time (snapshot was fine) ----------
+
+const afterSave = (mutate) => (w, api) => {
+  const real = api.writeTextFile;
+  api.writeTextFile = async (...a) => { await real(...a); if (a[0] === PATH) { mutate(w); api.writeTextFile = real; } };
+};
+const fresh = [
+  ["a draft is typed", (w) => { w.screens.t1 += "git push"; }, "screen-changed"],
+  ["new output appears", (w) => { w.screens.t1 = "more\n" + w.screens.t1; }, "screen-changed"],
+  ["a child process starts", (w) => { w.children[101] = true; }, "child-processes"],
+  ["pgrep stops working", (w) => { w.children[101] = undefined; }, "children-unknown"],
+  ["a Core-only pin appears", (w) => { w.core[0].labels["herdr.pinned"] = ""; }, "core-moved"],
+  ["the designation is removed", (w) => { delete w.core[0].labels["herdr.disposable"]; }, "core-moved"],
+  ["a foreground job starts", (w) => { w.core[0].foreground = { pid: 900, name: "vim", argv: ["vim"], cwd: "/synthetic" }; }, "core-moved"],
+  ["a descendant goes live in Core only", (w) => { w.core.push(rich("t50", 150, "node", {}, { parent: "t1" })); }, "core-moved"],
+  ["focus moves to the tab", (w) => { w.focused = { ...w.focused, tab: "tA" }; }, "moved"],
+  ["the other visible tabs get settled", (w) => { w.spaces[0].tabs[1].settled = true; w.spaces[0].tabs[2].settled = true; }, "moved"],
+];
+for (const [name, mutate, why] of fresh) {
+  test(`close refused when, after the save, ${name} (${why})`, async () => {
+    const w = designate(world());
+    const api = fakeApi(w);
+    await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true });
+    afterSave(mutate)(w, api);
+    const r = await at(api, T0 + TH, { closeArmed: true });
+    assert.equal(r.action.kind, "close");
+    assert.equal(r.action.why, why);
+    assert.deepEqual(api.calls.run, []);
+  });
+}
+
+test("mode change (disarm) during an in-flight close pass stops it", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true });
+  let n = 0;
+  const r = await at(api, T0 + TH, { closeArmed: true, allowed: (k) => k === "close" && n++ === 0 });
+  assert.equal(r.action.why, "mode-changed");
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("an ambiguous close (tab still there) is reported unverified and never retried", async () => {
+  const w = designate(world());
+  w.applyClose = false;
+  const api = fakeApi(w);
+  const memory = {};
+  const r = await run(api, T0, T0 + TH, { closeArmed: true, memory });
+  assert.equal(r.action.why, "unverified");
+  assert.equal(r.action.attempted, true);
+  await run(api, T0 + TH + SCAN_MS, T0 + 2 * TH, { closeArmed: true, memory }, SCAN_MS);
+  assert.equal(closes(api).length, 1);
+});
+
+test("a failed pass in between restarts the close clock too", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  const memory = {};
+  await run(api, T0, T0 + TH - 2 * MAX_GAP_MS, { closeArmed: true, memory });
+  const real = api.spaces;
+  api.spaces = () => { throw new Error("x"); };
+  await at(api, T0 + TH - MAX_GAP_MS, { closeArmed: true, memory });
+  api.spaces = real;
+  const r = await at(api, T0 + TH, { closeArmed: true, memory });
+  assert.equal(row(r, "tA").closeIdleMs, 0);
+  assert.deepEqual(closes(api), []);
+});
+
+// ---------- canary ----------
+
+const canary = (api, now, o = {}) => pass(api, { owner: OWNER, path: CPATH, proofPath: PROOF, canary: true, clock: () => now, thresholdMs: TH, ...o });
+
+test("canary: never acts even when asked, armed or clicked; uses its own state file", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  let r;
+  for (let now = T0; now <= T0 + 2 * TH; now += MAX_GAP_MS) r = await canary(api, now, { closeArmed: true, autoSettle: true });
+  const click = await canary(api, T0 + 2 * TH + SCAN_MS, { request: { tabId: "tA" } });
+  assert.equal(click.action.why, "canary");
+  assert.deepEqual(api.calls.run, []);
+  assert.equal(api.files.has(PATH), false, "production state is never primed by a canary");
+  assert.ok(api.files.has(CPATH));
+  assert.equal(row(r, "tA").candidate, true);
+  assert.equal(row(r, "tA").closeIdleMs, 0, "no close clock in a canary");
+});
+
+test("canary proof: counts passes, observations, gaps, failures and candidates; 0 attempts; no PII", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  for (let now = T0; now <= T0 + TH; now += SCAN_MS) await canary(api, now);
+  await canary(api, T0 + TH + 10 * MAX_GAP_MS); // a long sampling gap (sleep/exit)
+  const real = api.spaces;
+  api.spaces = () => { throw new Error("x"); };
+  await canary(api, T0 + TH + 10 * MAX_GAP_MS + SCAN_MS);
+  api.spaces = real;
+  let now = T0 + TH + 10 * MAX_GAP_MS + 2 * SCAN_MS;
+  w.onHc = () => { now += 31 * 1000; };
+  await pass(api, { owner: OWNER, path: CPATH, proofPath: PROOF, canary: true, clock: () => now, thresholdMs: TH });
+  w.onHc = null;
+  const text = api.files.get(PROOF);
+  const p = parseProof(text);
+  assert.equal(p.firstPass, T0);
+  assert.equal(p.savedPasses, 62);
+  assert.equal(p.passes, 64);
+  assert.equal(p.failedPasses, 2);
+  assert.equal(p.slowPasses, 1);
+  assert.equal(p.gapsOverLimit, 1);
+  assert.equal(p.maxGapMs, 10 * MAX_GAP_MS);
+  assert.equal(p.observations, 62 * 3);
+  assert.equal(p.actionAttempts, 0);
+  assert.ok(p.maxCandidates >= 2);
+  assert.equal(p.thresholdMs, TH);
+  for (const s of ["tA", "tB", "t1", "shell", "demo", "SECRET", "herdr", "/synthetic", PROMPT]) assert.ok(!text.includes(s), `proof leaks ${s}`);
+  for (const [k, v] of Object.entries(p)) if (typeof v === "number") assert.ok(Number.isSafeInteger(v) && v >= 0, k);
+});
+
+test("canary proof: malformed file restarts counters; CAS loss does not overwrite", async () => {
+  const api = fakeApi(world());
+  api.files.set(PROOF, "{nope");
+  await canary(api, T0);
+  assert.equal(parseProof(api.files.get(PROOF)).passes, 1);
+  const realRead = api.readTextFile;
+  api.readTextFile = async (p) => { const t = await realRead(p); if (p === PROOF) api.files.set(p, t + " "); return t; };
+  await canary(api, T0 + SCAN_MS);
+  api.readTextFile = realRead;
+  assert.equal(parseProof(api.files.get(PROOF)).passes, 1);
+  assert.equal(parseState(api.files.get(CPATH)).state.lease.owner, OWNER);
+});

@@ -3,8 +3,13 @@
 // and the persisted observation state. Nothing in this file acts.
 
 export const HOUR = 3600 * 1000;
-// The idle threshold. Callers may raise it, never lower it.
-export const MIN_IDLE_MS = 72 * HOUR;
+// Observed-idle threshold: configurable from 1 hour to 30 days, default one
+// week (the middle of desktop Safari's 1 day / 1 week / 1 month tab choices;
+// terminal processes are more fragile than web pages).
+export const DEFAULT_IDLE_HOURS = 168;
+export const MIN_IDLE_HOURS = 1;
+export const MAX_IDLE_HOURS = 720;
+export const DEFAULT_IDLE_MS = DEFAULT_IDLE_HOURS * HOUR;
 export const SCAN_MS = 60 * 1000;
 // A gap longer than this between successful scans resets every tab (~2.5 scans).
 export const MAX_GAP_MS = 150 * 1000;
@@ -13,9 +18,41 @@ export const MAX_PASS_MS = 30 * 1000;
 export const STATE_VERSION = 1;
 const IDLE_STATUSES = new Set([null, undefined, "", "idle"]);
 
-export function idleThreshold(requested) {
-  const n = Number(requested);
-  return Number.isFinite(n) && n > MIN_IDLE_MS ? n : MIN_IDLE_MS;
+// Hours from props -> milliseconds, clamped to [1h, 720h]; anything not a finite number -> default.
+export function idleHoursToMs(hours, fallbackHours = DEFAULT_IDLE_HOURS) {
+  const n = typeof hours === "number" ? hours : typeof hours === "string" && hours.trim() !== "" ? Number(hours) : NaN;
+  const h = Number.isFinite(n) ? Math.min(MAX_IDLE_HOURS, Math.max(MIN_IDLE_HOURS, n)) : fallbackHours;
+  return Math.round(h * HOUR);
+}
+// Milliseconds -> milliseconds, same bounds (for callers that already hold ms).
+export function idleThreshold(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return DEFAULT_IDLE_MS;
+  return Math.min(MAX_IDLE_HOURS * HOUR, Math.max(MIN_IDLE_HOURS * HOUR, n));
+}
+
+// Interactive shells a designated disposable terminal may run as its root.
+export const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh"]);
+// "/bin/zsh" -> "zsh", "-bash" (login shell) -> "bash".
+export function programName(argv0) {
+  if (typeof argv0 !== "string" || argv0 === "") return null;
+  const base = argv0.slice(argv0.lastIndexOf("/") + 1).replace(/^-/, "");
+  return base || null;
+}
+// The exact, documented opt-in markers (Core labels on the terminal).
+export const DISPOSABLE_LABEL = "herdr.disposable";
+export const DISPOSABLE_VALUE = "1";
+export const PROMPT_LABEL = "herdr.disposable.prompt";
+
+// True only when the last non-blank line of `text`, with trailing spaces
+// removed, equals `prompt` (trailing spaces removed) exactly.
+export function promptMatches(text, prompt) {
+  if (typeof text !== "string" || typeof prompt !== "string") return false;
+  const want = prompt.replace(/\s+$/, "");
+  if (!want) return false;
+  const lines = text.replace(/\r/g, "").split("\n").map((l) => l.replace(/\s+$/, ""));
+  while (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return lines.length > 0 && lines[lines.length - 1] === want;
 }
 
 // Small, salted, non-cryptographic 53-bit hash (two mixed 32-bit lanes).
@@ -34,7 +71,7 @@ export function opaque(salt, text) {
 }
 
 export function freshState(_now, salt) {
-  return { version: STATE_VERSION, salt, lastScan: null, lease: null, tabs: {} };
+  return { version: STATE_VERSION, salt, lastScan: null, lease: null, thresholdMs: null, tabs: {} };
 }
 
 // Accept only a state we fully understand; anything else is treated as absent.
@@ -49,8 +86,10 @@ export function parseState(text) {
   }
   for (const [id, r] of Object.entries(v.tabs)) {
     if (!r || typeof r !== "object" || !Number.isFinite(r.first) || !Number.isFinite(r.last) ||
-        r.first > r.last || typeof r.sig !== "string") delete v.tabs[id];
+        r.first > r.last || typeof r.sig !== "string") { delete v.tabs[id]; continue; }
+    if (r.closeFirst != null && !(Number.isFinite(r.closeFirst) && r.closeFirst >= r.first && r.closeFirst <= r.last)) delete r.closeFirst;
   }
+  if (!Number.isFinite(v.thresholdMs)) v.thresholdMs = null;
   if (v.lease && (typeof v.lease.owner !== "string" || !Number.isFinite(v.lease.until))) v.lease = null;
   return { state: v, problem: null };
 }
@@ -144,6 +183,8 @@ export function describeTab(snap, space, tab) {
     if (t.proc) parts.push(`proc:${t.address}|${t.proc.pid}|${t.proc.fgPid ?? ""}|${t.proc.fgName ?? ""}`);
     const scr = snap.screens.get(t.address);
     if (scr) parts.push(`scr:${t.address}|${scr}`);
+    if (snap.children?.has(t.address)) parts.push(`kids:${t.address}|${snap.children.get(t.address)}`);
+    if (snap.prompts?.has(t.address)) parts.push(`prompt:${t.address}|${snap.prompts.get(t.address)}`);
   }
   for (const g of agents.slice().sort((a, b) => (a.address < b.address ? -1 : 1))) {
     parts.push(`a:${g.address}|${g.seq ?? ""}|${g.since ?? ""}`);
@@ -165,7 +206,10 @@ export function observe(prev, snap, now, opts = {}) {
   let globalReset = null;
   if (state.lastScan != null && now < state.lastScan) globalReset = "clock-backwards";
   else if (state.lastScan != null && now - state.lastScan > MAX_GAP_MS) globalReset = "observation-gap";
+  // A smaller threshold (or one we can't verify) must not inherit time observed under another policy.
+  else if (Object.keys(state.tabs).length && !(Number.isFinite(state.thresholdMs) && threshold >= state.thresholdMs)) globalReset = "threshold-narrowed";
   if (globalReset) state.tabs = {};
+  state.thresholdMs = threshold;
 
   const rows = [];
   const seen = new Set();
@@ -201,4 +245,33 @@ export function settleBlocker(row) {
   if (row.protections.length) return row.protections[0];
   if (!row.candidate) return row.idleMs === 0 && row.reset ? row.reset : "under-threshold";
   return row.reviewOnly[0] ?? "review-only";
+}
+
+// Why a row's tab may not be auto-closed, from one snapshot. Empty means every
+// static gate holds; closing also needs a candidate whose close clock (armed
+// time) reached the threshold, and the adapter re-proves each gate fresh.
+export function closeBlockers(snap, row) {
+  const out = [];
+  // Not "is a candidate yet": the close clock may run alongside the idle clock.
+  if (row.protections.length) out.push(row.protections[0]);
+  if (row.reviewOnly.length) out.push(row.reviewOnly[0]);
+  if (!row.local) out.push("remote");
+  if (row.kind !== "shell") out.push(row.kind === "agent" ? "agent" : "not-a-shell");
+  if (row.paneTerms.length !== 1 || row.modPanes) out.push("not-single-pane");
+  if (row.members.length !== 1 || row.descendants.length) out.push("other-terminals");
+  const addr = row.paneTerms[0];
+  const t = addr ? snap.terminals.get(addr) : null;
+  if (!t || addr.includes("/")) { out.push("terminal-unverified"); return [...new Set(out)]; }
+  if (t.detail !== "ok" || t.state !== "live" || !t.proc) out.push("terminal-unverified");
+  if (!t.disposable) out.push("not-designated");
+  if (t.pinned) out.push("pinned");
+  if (t.reported || t.status != null) out.push("reports-status");
+  if (t.proc) {
+    if (t.proc.fgPid !== t.proc.pid) out.push("foreground-job");
+    if (!SHELLS.has(t.proc.fgName) || programName(t.proc.argv0) !== t.proc.fgName) out.push("not-a-plain-shell");
+  }
+  const kids = snap.children?.get(addr);
+  if (kids !== false) out.push(kids === true ? "child-processes" : "children-unknown");
+  if (snap.prompts?.get(addr) !== true) out.push("prompt-unproven");
+  return [...new Set(out)];
 }

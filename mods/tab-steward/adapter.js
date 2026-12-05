@@ -1,13 +1,18 @@
 // Tab Steward adapter: reads Herdr and herdr-core through an injected `api`
 // object (the real `herdr` module in main.js, fakes in tests) and turns them
-// into the normalized snapshot policy.js works on. The only command it ever
-// runs is `tab.settle` on one exact tab id, from pass(), when asked.
+// into the normalized snapshot policy.js works on. The only commands it ever
+// runs are `tab.settle` and (armed auto-close only) `tab.close`, each on one
+// exact tab id, from pass().
 import {
   MAX_GAP_MS, MAX_PASS_MS, opaque, freshState, parseState, serializeState,
-  leaseHeldByOther, observe, settleBlocker,
+  leaseHeldByOther, observe, settleBlocker, closeBlockers, promptMatches, idleThreshold,
+  DISPOSABLE_LABEL, DISPOSABLE_VALUE, PROMPT_LABEL, SHELLS, programName,
 } from "./policy.js";
 
 export const STATE_FILE = "mods/tab-steward/.state.json";
+// Canary installs keep separate files so a dry run never primes a live close.
+export const CANARY_STATE_FILE = "mods/tab-steward/.canary-state.json";
+export const CANARY_PROOF_FILE = "mods/tab-steward/.canary.json";
 const CONCURRENCY = 4;
 const SCREEN_CAP = 96;
 const SCREEN_LINES = "40";
@@ -173,7 +178,13 @@ export async function collect(api, salt) {
       status: word(d?.status) ?? word(app?.status),
       statusMs: num(d?.status_ms), turn: num(d?.turn) ?? num(list?.get(address)?.turn), createdMs: num(d?.created_ms),
       reported: !!(d?.reported || app?.report),
-      proc: d ? { pid: d.pid, fgPid: Number.isInteger(fg?.pid) ? fg.pid : null, fgName: typeof fg?.name === "string" ? fg.name : null } : null,
+      proc: d ? {
+        pid: d.pid, fgPid: Number.isInteger(fg?.pid) ? fg.pid : null, fgName: typeof fg?.name === "string" ? fg.name : null,
+        argv0: Array.isArray(d.argv) && typeof d.argv[0] === "string" ? d.argv[0] : null,
+      } : null,
+      // Exact opt-in markers, from Core only. Kept in memory, never saved.
+      disposable: !prefix && detail === "ok" && d?.labels?.[DISPOSABLE_LABEL] === DISPOSABLE_VALUE,
+      promptLabel: !prefix && typeof d?.labels?.[PROMPT_LABEL] === "string" ? d.labels[PROMPT_LABEL] : null,
     });
   });
 
@@ -187,16 +198,40 @@ export async function collect(api, salt) {
   // Each pane terminal's screen plus recent history, hashed at once under the
   // state's salt. The text never leaves this function.
   const screens = new Map();
+  const prompts = new Map();
+  const children = new Map();
   const targets = [];
   for (const s of spaces) for (const t of s.tabs) for (const p of t.panes) if (p.terminal) targets.push(p.terminal);
   await pool(targets.slice(0, SCREEN_CAP), CONCURRENCY, async (a) => {
-    const r = await safe(() => api.hc(["read", a, "--lines", SCREEN_LINES]), null);
-    if (r && r.code === 0 && typeof r.stdout === "string") screens.set(a, opaque(salt, r.stdout));
+    const term = terminals.get(a);
+    const sc = await readScreen(api, a, salt, term?.disposable ? term.promptLabel : null);
+    if (!sc) return;
+    screens.set(a, sc.hash);
+    if (term?.disposable) prompts.set(a, sc.prompt);
   });
+  // Designated disposable shells only: are there processes under the root?
+  const designated = [...terminals.values()].filter((t) => t.disposable && t.state === "live" && Number.isInteger(t.proc?.pid));
+  await pool(designated, CONCURRENCY, async (t) => { children.set(t.address, await hasChildren(api, t.proc.pid)); });
 
   const core = { keys: list ? [...list.keys()].sort() : null, details: new Map() };
   order.forEach((a, i) => { if (!machinePrefix(a)) core.details.set(a, details[i]); });
-  return { spaces, terminals, agents, focusedTab: str(raw.focused?.tab), screens, inventoryGaps, raw, core, salt };
+  return { spaces, terminals, agents, focusedTab: str(raw.focused?.tab), screens, prompts, children, inventoryGaps, raw, core, salt };
+}
+
+// One screen + history read, reduced at once to a salted hash and (for a
+// designated shell) whether its last line is exactly the declared prompt.
+async function readScreen(api, address, salt, promptLabel) {
+  const r = await safe(() => api.hc(["read", address, "--lines", SCREEN_LINES]), null);
+  if (!r || r.code !== 0 || typeof r.stdout !== "string") return null;
+  return { hash: opaque(salt, r.stdout), prompt: promptMatches(r.stdout, promptLabel) };
+}
+
+// `pgrep -P <pid>`: exit 1 means no children; exit 0 means children; anything
+// else (missing pgrep, timeout, error) is unknown. Its output is discarded.
+async function hasChildren(api, pid) {
+  if (typeof api.exec !== "function") return null;
+  const r = await safe(() => api.exec("pgrep", ["-P", String(pid)], { timeout: 5000 }), null);
+  return r?.code === 1 ? false : r?.code === 0 ? true : null;
 }
 
 // Core-side facts that must not move between a pass's read and its action:
@@ -209,7 +244,8 @@ export function coreView(keys, details, focus) {
     const v = [a, x.detail, hasPin(d?.labels), d?.parent ?? null, d?.labels?.["herdr.tab"] ?? null, d?.state ?? null];
     if (focus.has(a)) {
       v.push(d?.pid ?? null, d?.foreground?.pid ?? null, d?.foreground?.name ?? null, d?.created_ms ?? null,
-        word(d?.status), d?.status_ms ?? null, d?.turn ?? null);
+        word(d?.status), d?.status_ms ?? null, d?.turn ?? null, d?.reported ?? null,
+        JSON.stringify(d?.argv ?? null), JSON.stringify(Object.entries(d?.labels ?? {}).sort()));
     }
     return v;
   }));
@@ -237,24 +273,28 @@ async function save(api, path, state, expected) {
   try { await api.writeTextFile(path, serializeState(state), expected); return true; } catch { return false; }
 }
 
-// One observation pass, optionally followed by one settle:
-//   request: { tabId } — the person clicked Settle on this exact tab
-//   autoSettle: true   — settle the longest-idle actionable tab, if any
-//   memory: {}         — kept by the caller across passes (see resetPending)
-//   allowed: () => bool — read right before the command (mode still permits it)
+// One observation pass, optionally followed by at most one action:
+//   request: { tabId }  — the person clicked Settle on this exact tab
+//   closeArmed: true    — auto-close the longest-idle close-eligible tab, if any
+//   autoSettle: true    — otherwise settle the longest-idle actionable tab, if any
+//   canary: true        — forced report-only: no action at all, plus a proof file
+//   memory: {}          — kept by the caller across passes
+//   allowed: (kind) => bool — read right before a command (mode still permits it)
 // A failed pass (Herdr data unavailable, clock backwards, too slow) breaks
 // continuity: the next good pass restarts every clock, even within 150 s.
-// The settle happens only if this pass's own observation was saved (CAS),
-// Core and the App did not move since the pass read them, and it is quick.
+// Any action needs this pass's observation saved (CAS) and a fresh Core and
+// App read that match it; a close also re-proves its shell gates fresh.
 export async function pass(api, {
-  owner, path, clock, thresholdMs, write = true, request = null, autoSettle = false,
-  memory = {}, allowed = () => true, log = () => {},
+  owner, path, clock, thresholdMs, write = true, request = null, autoSettle = false, closeArmed = false,
+  canary = false, proofPath = null, memory = {}, allowed = () => true, log = () => {},
 }) {
+  const threshold = idleThreshold(thresholdMs);
+  if (canary) { autoSettle = false; closeArmed = false; }
   const loaded = await loadState(api, path);
   const t0 = clock();
   const prev = loaded.state ?? freshState(t0, opaque(String(Math.random()), String(t0)));
   const base = { rows: [], problem: loaded.problem, action: null };
-  const refuse = (why) => (request ? done(log, request.tabId, { ok: false, why }) : null);
+  const refuse = (why) => (request ? done(log, "settle", request.tabId, { ok: false, why }) : null);
   if (leaseHeldByOther(prev, owner, t0)) return { ...base, passive: true, action: refuse("another-observer") };
 
   const fail = async (why) => {
@@ -264,7 +304,8 @@ export async function pass(api, {
       const cleared = { ...prev, tabs: {}, lastScan: null, lease: { owner, until: t0 + MAX_GAP_MS } };
       await save(api, path, cleared, loaded.text);
     }
-    return { ...base, error: why, action: refuse(why) };
+    if (canary && write && proofPath) await recordCanary(api, proofPath, { t0, error: why, threshold });
+    return { ...base, error: why, action: refuse(canary ? "canary" : why) };
   };
   const snap = await collect(api, prev.salt);
   if (snap.fatal) return fail(snap.fatal);
@@ -274,39 +315,74 @@ export async function pass(api, {
 
   // Credit the observation to the start of the pass, never later.
   const after = memory.resetPending ? { ...prev, tabs: {}, lastScan: null } : prev;
-  const observed = observe(after, snap, t0, { thresholdMs });
+  const observed = observe(after, snap, t0, { thresholdMs: threshold });
   const { state, rows } = observed;
   const globalReset = memory.resetPending ? "previous-pass-failed" : observed.globalReset;
+
+  // Close authorization has its own clock: it starts only while auto-close is
+  // armed and every static close gate holds, so arming never spends time
+  // observed before it.
+  for (const r of rows) {
+    const rec = state.tabs[r.id];
+    r.closeBlockers = closeBlockers(snap, r);
+    if (closeArmed && !r.closeBlockers.length) rec.closeFirst ??= t0;
+    else delete rec.closeFirst;
+    r.closeIdleMs = rec.closeFirst == null ? 0 : t0 - rec.closeFirst;
+    r.closeEligible = closeArmed && r.actionable && !r.closeBlockers.length && r.closeIdleMs >= threshold;
+  }
   state.lease = { owner, until: t0 + MAX_GAP_MS };
   const savedText = serializeState(state);
   const saved = write ? await save(api, path, state, loaded.text) : false;
   if (saved) memory.resetPending = false;
   const result = { rows, state, saved, globalReset, problem: loaded.problem, action: null };
+  if (canary && write && proofPath) result.canary = await recordCanary(api, proofPath, { t0, rows, saved, threshold });
 
-  let target = null;
+  let target = null, kind = "settle";
   if (request) target = rows.find((r) => r.id === request.tabId) ?? { missing: request.tabId };
-  else if (autoSettle) target = rows.filter((r) => r.actionable && !r.settled).sort((a, b) => b.idleMs - a.idleMs)[0] ?? null;
+  else {
+    const attempted = memory.attempted ?? new Set();
+    if (closeArmed) {
+      target = rows.filter((r) => r.closeEligible && !attempted.has(r.id)).sort((a, b) => b.idleMs - a.idleMs)[0] ?? null;
+      if (target) kind = "close";
+    }
+    if (!target && autoSettle) target = rows.filter((r) => r.actionable && !r.settled).sort((a, b) => b.idleMs - a.idleMs)[0] ?? null;
+  }
   if (!target) return result;
   const tabId = target.missing ?? target.id;
-  const stop = (why) => { result.action = done(log, tabId, { ok: false, why }); return result; };
+  const stop = (why) => { result.action = done(log, kind, tabId, { ok: false, why }); return result; };
+  if (canary) return stop("canary");
   if (!saved) return stop("state-not-saved");
-  const why = settleBlocker(target.missing ? null : target);
-  if (why) return stop(why);
-  if (!allowed()) return stop("mode-changed");
+  if (kind === "settle") { const why = settleBlocker(target.missing ? null : target); if (why) return stop(why); }
+  if (!allowed(kind)) return stop("mode-changed");
 
   // Core last look: exact local row set, pins, parents, tab labels, and the
-  // target's own processes and statuses must match what this pass read.
+  // target's own processes, statuses, argv and labels must match this pass.
   const focus = new Set([...target.members, ...target.descendants]);
   const fc = await freshCore(api);
   if (!fc || !snap.core.keys) return stop("core-inventory-incomplete");
   if (coreView(fc.keys, fc.details, focus) !== coreView(snap.core.keys, snap.core.details, focus)) return stop("core-moved");
+
+  let root = null;
+  if (kind === "close") {
+    // Re-prove the close gates from fresh reads, not from the snapshot.
+    root = target.paneTerms[0];
+    const d = fc.details.get(root)?.d;
+    const term = snap.terminals.get(root);
+    if (!d || !rootGate(d)) return stop("root-gate");
+    const sc = await readScreen(api, root, prev.salt, d.labels[PROMPT_LABEL]);
+    if (!sc || sc.hash !== snap.screens.get(root)) return stop("screen-changed");
+    if (!sc.prompt) return stop("prompt-unproven");
+    const kids = await hasChildren(api, d.pid);
+    if (kids !== false) return stop(kids ? "child-processes" : "children-unknown");
+    if (!term?.disposable) return stop("not-designated");
+  }
   // Nobody invalidated or advanced the observation since we saved it.
   if ((await loadState(api, path)).text !== savedText) return stop("state-changed");
 
   // Final look, with no await between it and the command.
   const t2 = clock();
   if (t2 < t0 || t2 - t0 > MAX_PASS_MS) return stop("observation-stale");
-  if (!allowed()) return stop("mode-changed");
+  if (!allowed(kind)) return stop("mode-changed");
   let fresh;
   try {
     fresh = { spaces: api.spaces(), panes: api.panes(), agents: api.agents(), terminals: api.terminals(), focused: api.focused() };
@@ -314,15 +390,113 @@ export async function pass(api, {
     return stop("app-unavailable");
   }
   if (appCheck(fresh, tabId) !== appCheck(snap.raw, tabId)) return stop("moved");
+  if (kind === "close") {
+    const space = (Array.isArray(fresh.spaces) ? fresh.spaces : []).find((s) => (s?.tabs ?? []).some((t) => t?.id === tabId));
+    const others = (space?.tabs ?? []).filter((t) => t?.id !== tabId);
+    if (!others.length) return stop("last-tab");
+    if (!others.some((t) => !t.settled)) return stop("last-visible-tab");
+    // One attempt per tab per copy: an ambiguous outcome is never retried.
+    (memory.attempted ??= new Set()).add(tabId);
+  }
   let r;
-  try { r = await api.run("tab.settle", { id: tabId }); } catch { r = { error: "run-failed" }; }
+  try { r = await api.run(kind === "close" ? "tab.close" : "tab.settle", { id: tabId }); } catch { r = { error: "run-failed" }; }
   const failed = !!(r && typeof r === "object" && (r.error || r.ok === false));
-  result.action = done(log, tabId, failed ? { ok: false, why: "command-failed" } : { ok: true, why: null });
+  if (failed) { result.action = done(log, kind, tabId, { ok: false, why: "command-failed", attempted: kind === "close" }); return result; }
+  if (kind === "close") {
+    // Verify through the exact App mapping: the tab id is gone and its terminal is no longer live.
+    const sp = await safe(() => api.spaces(), null);
+    const tm = await safe(() => api.terminals(), null);
+    const tabGone = Array.isArray(sp) && !sp.some((s) => (s?.tabs ?? []).some((t) => t?.id === tabId));
+    const termGone = Array.isArray(tm) && !tm.some((t) => t?.address === root && (t.state ?? "live") === "live");
+    result.action = done(log, kind, tabId, tabGone && termGone
+      ? { ok: true, why: null, attempted: true, verified: true }
+      : { ok: false, why: "unverified", attempted: true, verified: false });
+    return result;
+  }
+  result.action = done(log, kind, tabId, { ok: true, why: null });
   return result;
 }
 
-function done(log, tabId, result) {
-  // Sanitized: an opaque tab id and a reason code, never names or text.
-  log(`tab-steward: settle ${tabId} ${result.ok ? "ok" : `refused:${result.why}`}`);
-  return { tabId, ...result };
+// The fresh root must still be a live, designated, unpinned plain shell that
+// is its own foreground process, with name and argv0 agreeing exactly.
+function rootGate(d) {
+  const fg = d.foreground;
+  const argv0 = Array.isArray(d.argv) && typeof d.argv[0] === "string" ? d.argv[0] : null;
+  return d.state === "live" && isObj(d.labels) && d.labels[DISPOSABLE_LABEL] === DISPOSABLE_VALUE &&
+    !hasPin(d.labels) && !d.reported && word(d.status) == null && d.parent == null &&
+    isObj(fg) && fg.pid === d.pid && SHELLS.has(fg.name) && programName(argv0) === fg.name;
+}
+
+// ---- canary proof: small, standalone, integers and times only ----
+
+const PROOF_VERSION = 1;
+const COUNTERS = ["passes", "savedPasses", "unsavedPasses", "failedPasses", "slowPasses", "clockBackwardPasses",
+  "gapsOverLimit", "observations", "protectedObservations", "reviewOnlyObservations", "resetObservations",
+  "candidateObservations", "settleEligibleObservations", "closeGateObservations", "actionAttempts"];
+const LAST = ["tabs", "protected", "reviewOnly", "reset", "candidates", "settleEligible", "closeGatesPassed"];
+const safeInt = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+const add = (a, b) => Math.min(Number.MAX_SAFE_INTEGER, safeInt(a) + safeInt(b));
+
+export function parseProof(text) {
+  const v = typeof text === "string" ? parseJson(text) : undefined;
+  if (!isObj(v) || v.version !== PROOF_VERSION) return null;
+  const out = { version: PROOF_VERSION, mode: "report-only-canary", thresholdMs: safeInt(v.thresholdMs),
+    firstPass: Number.isFinite(v.firstPass) ? v.firstPass : null, lastPass: Number.isFinite(v.lastPass) ? v.lastPass : null,
+    maxGapMs: safeInt(v.maxGapMs), maxCandidates: safeInt(v.maxCandidates), last: {} };
+  for (const k of COUNTERS) out[k] = safeInt(v[k]);
+  for (const k of LAST) out.last[k] = safeInt(v.last?.[k]);
+  return out;
+}
+
+function emptyProof() {
+  return parseProof(JSON.stringify({ version: PROOF_VERSION }));
+}
+
+async function recordCanary(api, proofPath, { t0, rows = null, saved = false, error = null, threshold }) {
+  let text = null;
+  try { text = await api.readTextFile(proofPath); } catch { text = null; }
+  const p = parseProof(text) ?? emptyProof();
+  p.thresholdMs = safeInt(threshold);
+  p.passes = add(p.passes, 1);
+  if (error) {
+    p.failedPasses = add(p.failedPasses, 1);
+    if (error === "pass-too-slow") p.slowPasses = add(p.slowPasses, 1);
+    if (error === "clock-backwards") p.clockBackwardPasses = add(p.clockBackwardPasses, 1);
+  } else {
+    p.firstPass ??= t0;
+    if (p.lastPass != null) {
+      const gap = t0 - p.lastPass;
+      if (gap > MAX_GAP_MS || gap < 0) p.gapsOverLimit = add(p.gapsOverLimit, 1);
+      if (gap > p.maxGapMs) p.maxGapMs = safeInt(Math.round(gap));
+    }
+    p.lastPass = t0;
+    p[saved ? "savedPasses" : "unsavedPasses"] = add(p[saved ? "savedPasses" : "unsavedPasses"], 1);
+    const n = {
+      tabs: rows.length,
+      protected: rows.filter((r) => r.protections.length).length,
+      reviewOnly: rows.filter((r) => r.reviewOnly.length).length,
+      reset: rows.filter((r) => r.idleMs === 0).length,
+      candidates: rows.filter((r) => r.candidate).length,
+      settleEligible: rows.filter((r) => r.actionable && !r.settled).length,
+      closeGatesPassed: rows.filter((r) => r.actionable && !r.closeBlockers.length).length,
+    };
+    p.last = n;
+    p.observations = add(p.observations, n.tabs);
+    p.protectedObservations = add(p.protectedObservations, n.protected);
+    p.reviewOnlyObservations = add(p.reviewOnlyObservations, n.reviewOnly);
+    p.resetObservations = add(p.resetObservations, n.reset);
+    p.candidateObservations = add(p.candidateObservations, n.candidates);
+    p.settleEligibleObservations = add(p.settleEligibleObservations, n.settleEligible);
+    p.closeGateObservations = add(p.closeGateObservations, n.closeGatesPassed);
+    if (n.candidates > p.maxCandidates) p.maxCandidates = n.candidates;
+  }
+  p.actionAttempts = 0; // a canary never acts
+  try { await api.writeTextFile(proofPath, JSON.stringify(p, null, 1) + "\n", text); } catch { /* CAS lost: the next pass counts again */ }
+  return p;
+}
+
+function done(log, kind, tabId, result) {
+  // Sanitized: an action, an opaque tab id and a reason code, never names or text.
+  log(`tab-steward: ${kind} ${tabId} ${result.ok ? "ok" : `refused:${result.why}`}`);
+  return { tabId, kind, ...result };
 }

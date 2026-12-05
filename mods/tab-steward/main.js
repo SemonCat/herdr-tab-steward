@@ -1,15 +1,18 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
-  checking, appHome, readTextFile, writeTextFile, hc, run,
+  checking, appHome, readTextFile, writeTextFile, hc, exec, run,
   spaces, panes, agents, terminals, focused, machines, theme,
 } from "herdr";
-import { SCAN_MS, HOUR, idleThreshold } from "./policy.js";
-import { STATE_FILE, pass } from "./adapter.js";
+import { SCAN_MS, HOUR, idleHoursToMs } from "./policy.js";
+import { STATE_FILE, CANARY_STATE_FILE, CANARY_PROOF_FILE, pass } from "./adapter.js";
 
-const api = { spaces, panes, agents, terminals, focused, machines, hc, run, readTextFile, writeTextFile };
+const api = { spaces, panes, agents, terminals, focused, machines, hc, exec, run, readTextFile, writeTextFile };
 const MODE_KEY = "tab-steward.mode";
+const CLOSE_KEY = "tab-steward.autoclose";
+const ARM_MS = 20 * 1000;
 // report: list only. manual: Show/Settle buttons. auto: manual + at most one settle per pass.
+// Auto-close is separate: never part of this cycle (see closeArmed).
 const MODES = ["report", "manual", "auto"];
 const MODE_LABEL = { report: "Report-only", manual: "Manual settle", auto: "Auto-settle" };
 
@@ -21,39 +24,51 @@ function hours(ms) {
 
 export default class TabSteward extends View {
   init(props, cx) {
-    this.threshold = idleThreshold(Number(props?.idleHours) * HOUR);
+    // props.canary === true: forced report-only, separate state, proof file. Overrides everything.
+    this.canary = props?.canary === true;
+    this.threshold = this.canary ? idleHoursToMs(props?.canaryIdleHours, 1) : idleHoursToMs(props?.idleHours);
+    // props.allowClose === true is required before auto-close can even be armed.
+    this.allowClose = !this.canary && props?.allowClose === true;
     this.owner = `copy-${Math.random().toString(36).slice(2)}`;
     this.result = null;
-    this.memory = {}; // survives failed state writes: a failed pass still restarts clocks
+    this.memory = {}; // survives failed state writes; remembers close attempts (never retried)
     this.busy = false;
     this.note = "";
+    this.arming = 0;
     const saved = localStorage.getItem(MODE_KEY);
-    this.mode = MODES.includes(saved) ? saved : "report";
+    this.mode = this.canary ? "report" : MODES.includes(saved) ? saved : "report";
+    this.closeArmed = this.allowClose && localStorage.getItem(CLOSE_KEY) === "armed";
     this.checkMode = checking();
     if (this.checkMode) return; // herdr-app check: no scans, no file writes.
-    this.path = `${appHome()}/${STATE_FILE}`;
+    this.path = `${appHome()}/${this.canary ? CANARY_STATE_FILE : STATE_FILE}`;
+    this.proofPath = this.canary ? `${appHome()}/${CANARY_PROOF_FILE}` : null;
     cx.timer.every(SCAN_MS, (cx) => this.tick(cx, null));
     this.tick(cx, null);
   }
 
   tick(cx, request) {
     if (this.busy) return;
+    if (this.canary && request) return; // clicks never act in a canary
     this.busy = true;
     if (request) { this.note = "Settling: rechecking…"; cx.notify(); }
     cx.spawn(async (cx) => {
       try {
         this.result = await pass(api, {
           owner: this.owner, path: this.path, clock: () => Date.now(), thresholdMs: this.threshold,
-          request, autoSettle: !request && this.mode === "auto", memory: this.memory,
+          canary: this.canary, proofPath: this.proofPath,
+          request, autoSettle: !request && this.mode === "auto", closeArmed: !request && this.closeArmed,
+          memory: this.memory,
           // Read again right before the command: switching modes mid-pass stops it.
-          allowed: request ? () => this.mode !== "report" : () => this.mode === "auto",
+          allowed: (kind) => !this.canary && (kind === "close" ? this.allowClose && this.closeArmed
+            : request ? this.mode !== "report" : this.mode === "auto"),
           log: (line) => console.log(line),
         });
       } catch {
         this.result = { error: "scan-failed", rows: [] };
       }
       const a = this.result.action;
-      if (a) this.note = a.ok ? "Settled one tab (still running)." : `Not settled: ${a.why}.`;
+      if (a && a.kind === "close") this.note = a.ok ? "Closed one designated idle shell tab." : `Close not done: ${a.why}.`;
+      else if (a) this.note = a.ok ? "Settled one tab (still running)." : `Not settled: ${a.why}.`;
       this.busy = false;
       cx.notify();
     });
@@ -68,8 +83,12 @@ export default class TabSteward extends View {
   row(r, t) {
     const label = `${r.spaceName || "space"} › ${r.name || "tab"}`;
     const why = r.actionable ? `${r.kind} · may settle` : `review only · ${r.reviewOnly[0] ?? r.kind}`;
+    let close = "";
+    if (this.closeArmed && r.closeBlockers && !r.closeBlockers.length) {
+      close = r.closeEligible ? " · auto-close next" : ` · auto-close in ${hours(Math.max(0, this.threshold - r.closeIdleMs))}`;
+    }
     const controls = [];
-    if (this.mode !== "report" && !this.busy) {
+    if (!this.canary && this.mode !== "report" && !this.busy) {
       controls.push(this.button(`show-${r.id}`, "Show", t, () => run("tab.select", { id: r.id })));
       if (r.actionable && !r.settled) controls.push(this.button(`settle-${r.id}`, "Settle", t, (_e, cx) => this.tick(cx, { tabId: r.id })));
     }
@@ -77,8 +96,28 @@ export default class TabSteward extends View {
       .child(h_flex().justify_between().gap(6)
         .child(div().truncate().text_color(t.foreground).child(label))
         .child(div().text_color(t.idle).child(hours(r.idleMs))))
-      .child(div().text_color(r.actionable ? t.done : t.muted).text_size(11).child(`${why}${r.settled ? " · settled" : ""}`))
+      .child(div().text_color(r.actionable ? t.done : t.muted).text_size(11).child(`${why}${r.settled ? " · settled" : ""}${close}`))
       .when(controls.length > 0, (el) => el.child(h_flex().gap(4).text_size(11).children(controls)));
+  }
+
+  closeControl(t) {
+    if (!this.allowClose) return null;
+    if (this.closeArmed) {
+      return this.button("close-disarm", "Auto-close armed · disarm", t, (_e, cx) => {
+        this.closeArmed = false;
+        localStorage.setItem(CLOSE_KEY, "off");
+        cx.notify();
+      }, true);
+    }
+    if (this.arming > Date.now()) {
+      return this.button("close-arm-confirm", "Confirm: auto-close designated idle shells", t, (_e, cx) => {
+        this.arming = 0;
+        this.closeArmed = true;
+        localStorage.setItem(CLOSE_KEY, "armed");
+        cx.notify();
+      }, true);
+    }
+    return this.button("close-arm", "Auto-close: off", t, (_e, cx) => { this.arming = Date.now() + ARM_MS; cx.notify(); });
   }
 
   render(_cx) {
@@ -91,17 +130,23 @@ export default class TabSteward extends View {
     if (this.checkMode) status = "Check mode: not observing.";
     else if (!res) status = "First scan…";
     else if (res.passive) status = "Another Tab Steward copy is observing; this one only waits.";
-    else if (res.error) status = `Scan missed (${res.error}); idle clocks restart after a gap.`;
+    else if (res.error) status = `Scan missed (${res.error}); idle clocks restart.`;
     else status = `${rows.length} tabs watched · ${protectedCount} protected · ${cands.length} idle ≥ ${Math.round(this.threshold / HOUR)}h`;
+    const closeCtl = this.closeControl(t);
 
     return v_flex().id("root").size_full().bg(t.surface).p(8).gap(6).text_size(12)
       .child(h_flex().justify_between().items_center()
         .child(div().font_semibold().text_color(t.foreground).child("Tab Steward"))
-        .child(this.button("mode", MODE_LABEL[this.mode], t, (_e, cx) => {
-          this.mode = MODES[(MODES.indexOf(this.mode) + 1) % MODES.length];
-          localStorage.setItem(MODE_KEY, this.mode);
-          cx.notify();
-        }, this.mode !== "report")))
+        .child(this.canary
+          ? div().px(6).rounded(4).border(1).border_color(t.border).text_color(t.muted).child("Canary · report-only")
+          : this.button("mode", MODE_LABEL[this.mode], t, (_e, cx) => {
+            this.mode = MODES[(MODES.indexOf(this.mode) + 1) % MODES.length];
+            localStorage.setItem(MODE_KEY, this.mode);
+            cx.notify();
+          }, this.mode !== "report")))
+      .when(!!closeCtl, (el) => el.child(h_flex().text_size(11).child(closeCtl)))
+      .when(this.canary, (el) => el.child(div().text_color(t.dim).text_size(11)
+        .child(`Canary: never acts. Proof: ${CANARY_PROOF_FILE}`)))
       .child(div().text_color(t.muted).child(status))
       .child(div().text_color(t.dim).text_size(11)
         .child("Sampled about once a minute. Not proof that nobody typed or read anything. Settle hides a tab; it keeps running."))

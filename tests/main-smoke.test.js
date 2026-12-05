@@ -28,6 +28,7 @@ const STUBS = {
     export const readTextFile = async () => { throw new Error("none"); };
     export const writeTextFile = async (...a) => { h().writes.push(a[0]); };
     export const hc = async () => ({ code: 1, stdout: "", stderr: "" });
+    export const exec = async () => ({ code: 3, stdout: "", stderr: "" });
         export const run = async (...a) => { h().runs.push(a); };
     export const spaces = () => []; export const panes = () => []; export const agents = () => [];
     export const terminals = () => []; export const focused = () => null; export const machines = () => [];
@@ -89,7 +90,9 @@ test("live mode: ~60s timer, report-only shows candidates without action control
   const log = [];
   v.init({ idleHours: 1 }, fakeCx(log));
   assert.deepEqual(log.find((e) => e[0] === "timer"), ["timer", 60000]);
-  assert.equal(v.threshold, 72 * 3600 * 1000, "idleHours cannot lower the threshold");
+  assert.equal(v.threshold, 3600 * 1000, "idleHours: 1 is allowed");
+  assert.equal(v.allowClose, false);
+  assert.equal(v.closeArmed, false);
   await new Promise((r) => setImmediate(r));
   v.result = { rows: [
     { id: "tA", name: "n", spaceName: "s", candidate: true, actionable: true, idleMs: 73 * 3600e3, protections: [], reviewOnly: [], kind: "shell", settled: false },
@@ -106,5 +109,63 @@ test("live mode: ~60s timer, report-only shows candidates without action control
   const all = ids(tree);
   assert.ok(all.includes("settle-tA") && !all.includes("settle-tR") && all.includes("show-tR"));
   assert.ok(!all.some((i) => /close|confirm/.test(i)));
+  assert.deepEqual(globalThis.__herdr.runs, []);
+});
+
+function fresh(props, herdr = {}) {
+  globalThis.__herdr = { checking: false, writes: [], runs: [], ...herdr };
+  return import(`../mods/tab-steward/main.js?${Math.random()}`).then(({ default: C }) => {
+    const v = new C();
+    v.init(props, fakeCx([]));
+    return v;
+  });
+}
+
+test("defaults: 168h threshold, report-only, no auto-close control", async () => {
+  localStorage.m.clear();
+  const v = await fresh({});
+  assert.equal(v.threshold, 168 * 3600 * 1000);
+  assert.equal(v.mode, "report");
+  assert.ok(!ids(v.render(fakeCx([]))).some((i) => i.startsWith("close-")));
+});
+
+test("auto-close is a separate two-step arm, only with props.allowClose, never in the mode cycle", async () => {
+  localStorage.m.clear();
+  const v = await fresh({ allowClose: true });
+  assert.equal(v.closeArmed, false);
+  const tree = v.render(fakeCx([]));
+  assert.ok(ids(tree).includes("close-arm"));
+  // Cycling the mode button through every mode never arms close.
+  for (let i = 0; i < 6; i++) { v.mode = ["report", "manual", "auto"][i % 3]; }
+  assert.equal(v.closeArmed, false);
+  v.arming = Date.now() + 10000;
+  assert.ok(ids(v.render(fakeCx([]))).includes("close-arm-confirm"));
+  // A stored "armed" value is ignored without allowClose.
+  localStorage.setItem("tab-steward.autoclose", "armed");
+  const w = await fresh({});
+  assert.equal(w.closeArmed, false);
+  const x = await fresh({ allowClose: true });
+  assert.equal(x.closeArmed, true);
+});
+
+test("canary overrides stored modes and allowClose, shows the proof path, and clicks never act", async () => {
+  localStorage.m.clear();
+  localStorage.setItem("tab-steward.mode", "auto");
+  localStorage.setItem("tab-steward.autoclose", "armed");
+  const v = await fresh({ canary: true, allowClose: true, idleHours: 500 });
+  assert.equal(v.mode, "report");
+  assert.equal(v.allowClose, false);
+  assert.equal(v.closeArmed, false);
+  assert.equal(v.threshold, 3600 * 1000, "canary baseline defaults to 1h (canaryIdleHours)");
+  assert.match(v.path, /\.canary-state\.json$/);
+  assert.match(v.proofPath, /\.canary\.json$/);
+  v.busy = false;
+  v.tick(fakeCx([]), { tabId: "tA" });
+  assert.equal(v.busy, false, "a click in a canary starts nothing");
+  v.result = { rows: [{ id: "tA", name: "n", spaceName: "s", candidate: true, actionable: true, idleMs: 9e6, protections: [], reviewOnly: [], kind: "shell", settled: false, closeBlockers: [] }], saved: true };
+  const tree = v.render(fakeCx([]));
+  assert.ok(!ids(tree).some((i) => /^(show|settle|close|mode)/.test(i)));
+  assert.match(texts(tree).join("|"), /Canary · report-only/);
+  assert.match(texts(tree).join("|"), /mods\/tab-steward\/\.canary\.json/);
   assert.deepEqual(globalThis.__herdr.runs, []);
 });

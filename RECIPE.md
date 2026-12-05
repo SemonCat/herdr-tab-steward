@@ -1,12 +1,13 @@
 # Tab Steward
 
-A narrow panel on the right of the window lists tabs that have been idle for
-at least 72 hours of continuous, sampled observation. Each row shows the
-space and tab name, how long the mod has watched the tab sit idle, and
-whether it may be settled or is review-only (with the reason). The panel is
-report-only until you change modes. In Manual settle you can settle a
-candidate by hand. In Auto-settle the mod settles at most one tab per pass.
-Settling hides a tab and keeps it running. Nothing is ever closed.
+A narrow panel on the right of the window lists tabs in which nothing
+observable has happened for a configurable time (default one week). Each
+row shows the space and tab name, the observed idle time, and whether the
+tab may be settled or is review-only. The panel is report-only until you
+change modes. In Manual settle or Auto-settle the mod can settle tabs, which
+hides them and keeps them running. A separate, two-step **auto-close** can
+close only local shells you labelled as disposable, under strict gates.
+A **canary** install observes and records proof but can never act.
 
 ![Tab Steward](preview.png)
 
@@ -14,73 +15,81 @@ Settling hides a tab and keeps it running. Nothing is ever closed.
 
 ## What you see
 
-- **Header (top):** "Tab Steward" in semibold `foreground`. On the right is a mode button that cycles through "Report-only", "Manual settle" and "Auto-settle". The last two use `accent` for the border and text.
-- **Status line** in `muted`: `N tabs watched · P protected · K idle ≥ 72h`. Other messages replace it: "First scan…", "Check mode: not observing.", "Another Tab Steward copy is observing; this one only waits.", or "Scan missed (<code>)…".
+- **Header (top):** "Tab Steward" in semibold `foreground`. On the right is a mode button cycling "Report-only", "Manual settle" and "Auto-settle" (`accent` when not Report-only). In a canary this button is replaced by a plain "Canary · report-only" badge.
+- **Close control** (only with `allowClose: true`), 11 px: "Auto-close: off". Clicking it shows "Confirm: auto-close designated idle shells" for 20 s; confirming shows "Auto-close armed · disarm" in `accent`.
+- **Canary line** (canary only), `dim`: "Canary: never acts. Proof: mods/tab-steward/.canary.json".
+- **Status line** in `muted`: `N tabs watched · P protected · K idle ≥ Hh`.
 - **Caveat** in `dim`, 11 px: "Sampled about once a minute. Not proof that nobody typed or read anything. Settle hides a tab; it keeps running."
-- **Optional lines:** "State not saved this scan; clocks may restart." in `blocked`, and the last settle result in `accent` ("Settled one tab (still running)." or "Not settled: <code>.").
-- **Candidate list,** scrollable and sorted by idle time with the longest first. Each row is a bordered card (`border`, radius 4):
-  - line 1: the space and tab name, with the idle time (`73h 05m`) in `idle` on the right
-  - line 2: "<kind> · may settle" in `done`, or "review only · <reason>" in `muted`, plus "· settled" if the tab is settled
-  - line 3 (not in Report-only): Show, plus Settle on actionable, unsettled rows
+- **Candidate list,** sorted by idle time with the longest first. Each row is a bordered card:
+  - line 1: name, plus the idle time in `idle`
+  - line 2: "<kind> · may settle" (`done`) or "review only · <reason>" (`muted`). When armed and the gates hold, it adds "· auto-close in 3h 10m" or "· auto-close next".
+  - line 3 (Manual or Auto only): Show, Settle
 
 ## How it behaves
 
-- It scans about every 60 s (`cx.timer.every(60000)`), and each sample is credited to the start of its pass. Agent statuses `working`, `blocked` and `done` (and any unknown word) restart the clock. Focus and being the shown tab restart it too.
-- So does any fingerprint change: topology, pid or foreground, labels and parents, status time or turn, agent seq, or the hash of each pane terminal's screen plus its last 40 lines.
-- A screen that can't be read, inconsistent details, a gap over 150 s between saved samples, or a malformed state file all restart it as well.
-- A failed pass (data unavailable, a pass over 30 s, or the clock running backwards) restarts every clock at the next good pass, even within 150 s. The lease owner clears continuity on disk with CAS, and the copy also remembers the failure in memory.
-- Protected tabs never become candidates:
-  - pinned (`herdr.pinned` present, even empty, from `hc get` or the App, or `agents().pinned`)
-  - the last tab, or the last unsettled tab, of a space
-  - sub-agent descendants, or unknown parents
-- Some tabs are review-only: remote tabs, and tabs whose machine has any terminal without complete `hc get` details.
-- A settle happens only when all of these hold:
-  - the pass saved its observation with compare-and-swap
-  - the target is still actionable, and the mode still allows it
-  - a fresh local `hc ls` plus `hc get` matches the pass's own Core read: same rows, each row's detail status, pin, parent, tab label and state, plus the target's own processes and statuses
-  - the state file is unchanged since the save
-  - the pass is still within 30 s
-  - a synchronous re-read of the App roster, pins, focus and the target tab's panes, agents and terminals matches the pass's own read
-- If any check fails, it refuses with a reason code.
+- **Threshold:** `idleHours` prop, default 168, clamped to 1–720. Anything that isn't a finite number means 168. A smaller threshold than the one in the stored state restarts every clock.
+- **Sampling:** every 60 s, credited to the start of the pass. These restart a tab's clock:
+  - activity: focus, being shown, or any non-idle status (working, blocked, done, error…)
+  - any fingerprint change: topology, process identity, labels and parents, turn and status time, agent seq, and the screen-plus-history hash of every pane terminal; for designated shells also child presence and the prompt match
+  - an unreadable screen, inconsistent details, or a gap over 150 s
+  - a failed pass (restarts every clock)
+- **Protected:** pinned (App or Core `herdr.pinned`, even empty, or `agents().pinned`), last tab, last unsettled tab, descendants, unknown parents.
+- **Review-only:** remote tabs, and tabs on a machine where any terminal lacks complete `hc get` details.
+- **Settle:** manual, or automatic at most once per pass. It needs:
+  - a saved compare-and-swap pass
+  - a fresh Core `ls`+`get` that matches
+  - an unchanged state file, still within 30 s
+  - the mode still allowing it
+  - a synchronous App roster/pins/focus/tab match
+- **Auto-close** (only `allowClose: true` plus the in-panel arm) closes at most one tab per pass, and only a tab that meets all of these:
+  - a local single-pane plain shell
+  - Core label `herdr.disposable` exactly `1`
+  - the last screen line exactly equal to Core label `herdr.disposable.prompt`
+  - the root is the foreground process, the shell name and `argv[0]` agree, no parent, never reported a status
+  - `pgrep -P` exits 1
+  - not pinned, not the last or last unsettled tab
+  - armed for a full threshold while every gate held
+
+  Every gate is re-proved fresh before `run("tab.close", {id})`, which runs without `confirmed`. The result is verified via `spaces()`/`terminals()`. An ambiguous result is never retried.
+- **Canary** (`canary: true`):
+  - it ignores stored modes, `allowClose` and the arm, and refuses all actions
+  - it uses `.canary-state.json`, so it never primes production
+  - it writes `.canary.json` with bounded counters
+  - `canaryIdleHours` (default 1) sets its threshold
 
 ## Built from
 
 - `mods/tab-steward/mod.json`: `{"title":"Tab Steward","place":"right","size":300}`.
-- `main.js`:
-  - a `View` built with `v_flex`/`h_flex`/`div` and `theme()` colors
-  - `init` returns early when `checking()` is true, so it starts no timer and writes nothing
-  - each copy has a random owner id for the state lease
-  - the mode is kept in `localStorage` (`tab-steward.mode`)
-- `policy.js` (pure functions, no I/O):
-  - `describeTab` sorts each tab's findings into protections, incomplete, activity and review-only, and builds a salted opaque signature
-  - `observe` advances per-tab `{first, last, sig, reset}`
-  - `settleBlocker` says why a row can't be settled
-  - `MIN_IDLE_MS = 72h` is a floor
+- `main.js`: a `View` with `v_flex`/`h_flex`/`div` and `theme()` colors.
+  - `init` returns early when `checking()` is true.
+  - It reads props `idleHours`, `allowClose`, `canary` and `canaryIdleHours`.
+  - It stores `tab-steward.mode` and `tab-steward.autoclose` in `localStorage`.
+  - It keeps a per-copy `memory`: the failure flag and the set of close attempts.
+- `policy.js` (pure functions):
+  - `idleHoursToMs`/`idleThreshold` bounds
+  - `describeTab`, `observe` (with `threshold-narrowed`), `settleBlocker`
+  - `closeBlockers` (static close gates), `promptMatches` (exact last line), `programName`, `SHELLS`
 - `adapter.js`:
-  - `collect` reads the App, `hc ls --json` (bare: address, agent, cwd, name, state, turn) and `hc get <address> --json` for every terminal (rich: pid, foreground, labels, parent, created_ms, reported, status, status_ms, turn), four at a time
-  - it hashes `hc read <address> --lines 40` immediately
-  - `pass` loads the state, observes, saves with CAS, and may settle one tab after `appCheck`
-- No art beyond `preview.png`. No dependencies.
+  - `collect` reads the App, `hc ls`, `hc get` per terminal, `hc read` per pane (hashed at once), and `pgrep -P` for designated roots
+  - `pass` observes, keeps a per-tab `closeFirst` only while armed and gated, saves with CAS, then runs at most one action after fresh Core/screen/pgrep/state/App checks
+  - `recordCanary`/`parseProof` maintain the proof file
 
 ## Watch out
 
-- In hc 0.1.23, `hc ls --json` has **no** pid, foreground, labels, parent or created time. Only `hc get` has them. Never infer pins or descendants from `ls`.
-- Map terminals to tabs only by an exact pane `terminal` or an exact `herdr.tab` label. Remote ids carry a `machine/` prefix; their labels don't.
-- `writeTextFile(path, text, expected)` throws on a CAS mismatch. Treat it as "not saved" and never act in that pass.
-- Read the clock at the start and end of the pass. Credit the start. A slow, backward or fatal pass must break continuity, not simply be skipped: otherwise a good pass 60 s later would bridge it.
-- The App view can stay identical while Core changes (a pin label, a new sub-agent). Re-read Core (`ls` + `get`) before the final App check.
-- After a crash, only the last saved sample and the 150 s rule apply. The in-memory failure flag is gone.
-- A stock prompt can look identical with a typed draft. That is why there is no close and no "empty prompt" test.
-- Several copies of the mod share one file. A lease of 150 s keeps a single observer.
+- `hc ls --json` is bare in hc 0.1.23. Labels, parents, pid, argv and foreground come only from `hc get`.
+- Designation and the prompt are **Core** labels. App-only labels are not designation. Never infer "no draft" from a prompt sigil.
+- Only allow close to start counting after arming (`closeFirst`). Otherwise enabling close would consume weeks of report-only history at once.
+- `tab.close` without `confirmed` may leave the tab in place if Herdr asks the person first. That is "unverified": record the attempt and never retry it.
+- After a crash only the last saved sample and the 150 s rule apply. The in-memory failure flag and the close-attempt set are lost.
+- `lastPass - firstPass` in the canary proof is wall time. Sleep and quits show up as gaps.
 
 ## Done when
 
-- `herdr-app check mods/tab-steward` passes. In check mode the panel says "Check mode: not observing." and no state file appears.
-- `node --test tests/` passes, including:
-  - 72 h − 1 ms (not listed) against exactly 72 h (listed)
-  - bare `ls` with rich `get`
-  - a missing `get` making local tabs review-only
-  - refusal on drift during awaited queries, on a lost CAS and on a stale clock
-  - auto-settle settling at most one tab per pass
-- In Report-only, no app command ever runs.
-- The state file holds no names, folders, programs or screen text.
+- `herdr-app check mods/tab-steward` passes. The check-mode panel says "Check mode: not observing."
+- `node --test tests/` passes. It covers:
+  - the 168 h boundary
+  - every close gate, and every fresh refusal after the save
+  - armed time not spending report-only history
+  - unverified closes never retried
+  - canary passes never acting, using separate files, and writing integer-only proof
+- With default props, no command ever runs, and no close control is shown.
