@@ -25,6 +25,7 @@ const STUBS = {
   "gpui-base": `export const v_flex = () => globalThis.__mk(); export const h_flex = () => globalThis.__mk();`,
   "herdr": `
     export const checking = () => false;
+    export const props = () => globalThis.__layoutProps ?? null;
     export const appHome = () => "/synthetic-home";
     export const readTextFile = async () => { throw new Error("none"); };
     export const writeTextFile = async () => {};

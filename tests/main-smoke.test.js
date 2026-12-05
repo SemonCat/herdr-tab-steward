@@ -24,6 +24,7 @@ const STUBS = {
   "herdr": `
     const h = () => globalThis.__herdr;
     export const checking = () => h().checking;
+    export const props = () => h().props ?? null;
     export const appHome = () => "/synthetic-home";
     export const readTextFile = async () => { throw new Error("none"); };
     export const writeTextFile = async (...a) => { h().writes.push(a[0]); };
@@ -240,4 +241,45 @@ test("props.monitor adds the active health proof file; it is off by default", as
   assert.match(v.proofPath, /\.monitor\.json$/);
   assert.match(v.path, /\.state\.json$/, "monitor observes production state, unlike a canary");
   assert.match(texts(v.render(fakeCx([]))).join("|"), /mods\/tab-steward\/\.monitor\.json/);
+});
+
+test("layout props arrive through the herdr module's props(), not the init argument", async () => {
+  localStorage.m.clear();
+  // Exactly what the live omarchy layout stores under content.props, with an
+  // empty init argument — the shape that left armSig null and no proof file.
+  const v = await fresh({}, { props: { idleHours: 168, allowClose: true, autoClose: true, armId: "rollout-7", monitor: true } });
+  assert.equal(v.threshold, 168 * 3600 * 1000);
+  assert.equal(v.allowClose, true);
+  assert.equal(v.closeArmed, true);
+  assert.equal(v.armSig, "props:rollout-7");
+  assert.equal(v.monitor, true);
+  assert.match(v.proofPath, /\.monitor\.json$/);
+  assert.match(v.path, /\.state\.json$/);
+});
+
+test("host props win over init args, and neither source still means report-only", async () => {
+  localStorage.m.clear();
+  const v = await fresh({ idleHours: 1, allowClose: false }, { props: { idleHours: 168, allowClose: true, autoClose: true } });
+  assert.equal(v.threshold, 168 * 3600 * 1000);
+  assert.equal(v.closeArmed, true);
+  // Init args still work on a runtime whose props() gives nothing.
+  const w = await fresh({ allowClose: true, autoClose: true, armId: "a" }, { props: null });
+  assert.equal(w.armSig, "props:a");
+  const x = await fresh(undefined, { props: undefined });
+  assert.equal(x.allowClose, false);
+  assert.equal(x.closeArmed, false);
+  assert.equal(x.monitor, false);
+  assert.equal(x.threshold, 168 * 3600 * 1000);
+});
+
+test("check mode is unchanged when props arrive from the host", async () => {
+  localStorage.m.clear();
+  globalThis.__herdr = { checking: true, writes: [], runs: [], props: { allowClose: true, autoClose: true, monitor: true } };
+  const { default: C } = await import(`../mods/tab-steward/main.js?${Math.random()}`);
+  const v = new C();
+  const log = [];
+  v.init({}, fakeCx(log));
+  assert.deepEqual(log, [], "no timer, no scan");
+  assert.equal(v.proofPath, undefined, "no paths resolved, so no files touched");
+  assert.match(texts(v.render(fakeCx(log))).join("|"), /Check mode/);
 });

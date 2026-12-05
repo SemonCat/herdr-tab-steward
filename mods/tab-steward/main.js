@@ -3,6 +3,7 @@ import { v_flex, h_flex } from "gpui-base";
 import {
   checking, appHome, readTextFile, writeTextFile, hc, exec, run,
   spaces, panes, agents, terminals, focused, machines, theme,
+  props as layoutProps,
 } from "herdr";
 import { SCAN_MS, HOUR, idleHoursToMs } from "./policy.js";
 import { STATE_FILE, CANARY_STATE_FILE, CANARY_PROOF_FILE, MONITOR_PROOF_FILE, pass } from "./adapter.js";
@@ -16,6 +17,18 @@ const ARM_MS = 20 * 1000;
 const MODES = ["report", "manual", "auto"];
 const MODE_LABEL = { report: "Report-only", manual: "Manual settle", auto: "Auto-settle" };
 
+const obj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : null);
+
+// Herdr 0.1.20 hands a layout's `content.props` to the mod through the
+// module's own props(), not through the init argument, which arrives empty.
+// Take both and let the host's answer win; a runtime that gives us neither
+// leaves every prop at its default, which is report-only.
+function hostProps(fromInit) {
+  let live = null;
+  try { live = typeof layoutProps === "function" ? layoutProps() : null; } catch { live = null; }
+  return { ...(obj(fromInit) ?? {}), ...(obj(live) ?? {}) };
+}
+
 function hours(ms) {
   const h = Math.floor(ms / HOUR);
   const m = Math.floor((ms % HOUR) / 60000);
@@ -23,18 +36,19 @@ function hours(ms) {
 }
 
 export default class TabSteward extends View {
-  init(props, cx) {
+  init(initProps, cx) {
+    const props = hostProps(initProps);
     // props.canary === true: forced report-only, separate state, proof file. Overrides everything.
-    this.canary = props?.canary === true;
-    this.threshold = this.canary ? idleHoursToMs(props?.canaryIdleHours, 1) : idleHoursToMs(props?.idleHours);
+    this.canary = props.canary === true;
+    this.threshold = this.canary ? idleHoursToMs(props.canaryIdleHours, 1) : idleHoursToMs(props.idleHours);
     // props.allowClose === true is required before auto-close can even be armed.
-    this.allowClose = !this.canary && props?.allowClose === true;
+    this.allowClose = !this.canary && props.allowClose === true;
     // props.monitor === true: an active install keeps the same health proof.
-    this.monitor = !this.canary && props?.monitor === true;
+    this.monitor = !this.canary && props.monitor === true;
     // Declarative opt-in: BOTH allowClose and autoClose exactly true. props.armId
     // names this arm, so a new one never inherits an older arm's observed time.
-    this.declaredClose = this.allowClose && props?.autoClose === true;
-    this.armId = typeof props?.armId === "string" && props.armId !== "" ? props.armId : null;
+    this.declaredClose = this.allowClose && props.autoClose === true;
+    this.armId = typeof props.armId === "string" && props.armId !== "" ? props.armId : null;
     this.owner = `copy-${Math.random().toString(36).slice(2)}`;
     this.result = null;
     this.memory = {}; // survives failed state writes; remembers close attempts (never retried)
