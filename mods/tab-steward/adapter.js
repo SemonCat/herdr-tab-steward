@@ -295,9 +295,12 @@ export async function pass(api, options) {
   const r = await runPass(api, options);
   const { write = true, proofPath = null, canary = false, closeArmed = false } = options;
   if (write && proofPath && !r.passive) {
+    // `armed` is the effective arm, which stays true on a manual settle pass
+    // (where closeArmed is false only because this pass is doing something else).
+    const armed = !canary && (options.armed ?? closeArmed) === true;
     r.proof = await recordProof(api, proofPath, {
       t0: r.t0, rows: r.rows, saved: r.saved, error: r.error ?? null, threshold: r.threshold,
-      canary, armed: !canary && closeArmed, action: r.action,
+      canary, armed, action: r.action,
     });
   }
   return r;
@@ -348,6 +351,9 @@ export async function runPass(api, {
   for (const r of rows) {
     const rec = state.tabs[r.id];
     r.closeBlockers = closeBlockers(snap, r);
+    // A close already reserved for this tab is never offered again, whatever
+    // the clocks say: the reservation outlives resets, re-arms and reloads.
+    if (state.closeTried[r.id] != null) r.closeBlockers.push("close-attempted");
     if (closeArmed && !r.closeBlockers.length) { if (armChanged) rec.closeFirst = t0; else rec.closeFirst ??= t0; }
     else delete rec.closeFirst;
     r.closeIdleMs = rec.closeFirst == null ? 0 : t0 - rec.closeFirst;
@@ -414,6 +420,21 @@ export async function runPass(api, {
     if (!d2 || !rootGate(d2)) return stop("root-gate");
     const kids2 = await hasChildren(api, d2.pid);
     if (kids2 !== false) return stop(kids2 ? "child-processes" : "children-unknown");
+
+    // Reserve the attempt (CAS) before anything can issue the command, so an
+    // ambiguous outcome — or a crash between the command and its verification
+    // — can never be retried, by this copy or by one started later. Reserving
+    // this early can only suppress a close; it never relaxes a protection.
+    const reserved = { ...state, closeTried: { ...state.closeTried, [tabId]: t1 } };
+    if (!(await save(api, path, reserved, savedText))) return stop("reservation-failed");
+    state.closeTried[tabId] = t1;
+
+    // The last await before the command: prove the screen once more, so a
+    // draft typed during the Core recheck, the second pgrep or the
+    // reservation write still aborts.
+    const sc2 = await readScreen(api, root, prev.salt, d2.labels[PROMPT_LABEL]);
+    if (!sc2 || sc2.hash !== snap.screens.get(root)) return stop("screen-changed");
+    if (!sc2.prompt) return stop("prompt-unproven");
   }
 
   // Final look, with no await between it and the command.

@@ -71,7 +71,7 @@ export function opaque(salt, text) {
 }
 
 export function freshState(_now, salt) {
-  return { version: STATE_VERSION, salt, lastScan: null, lease: null, thresholdMs: null, armSig: null, tabs: {} };
+  return { version: STATE_VERSION, salt, lastScan: null, lease: null, thresholdMs: null, armSig: null, closeTried: {}, tabs: {} };
 }
 
 // Accept only a state we fully understand; anything else is treated as absent.
@@ -92,6 +92,14 @@ export function parseState(text) {
   if (!Number.isFinite(v.thresholdMs)) v.thresholdMs = null;
   // Which arm the saved close clocks belong to; anything else means "not this one".
   if (typeof v.armSig !== "string") v.armSig = null;
+  // Close attempts already reserved for a tab id: { <tab id>: <epoch ms> }.
+  // Outlives clock resets and arm changes on purpose; a lost or unreadable
+  // entry must suppress a close, never permit one.
+  const tried = v.closeTried;
+  v.closeTried = {};
+  if (tried && typeof tried === "object" && !Array.isArray(tried)) {
+    for (const [id, ms] of Object.entries(tried)) if (Number.isFinite(ms)) v.closeTried[id] = ms;
+  }
   if (v.lease && (typeof v.lease.owner !== "string" || !Number.isFinite(v.lease.until))) v.lease = null;
   return { state: v, problem: null };
 }
@@ -204,7 +212,9 @@ export function describeTab(snap, space, tab) {
 // Advance observation state by one successful snapshot taken at `now`.
 export function observe(prev, snap, now, opts = {}) {
   const threshold = idleThreshold(opts.thresholdMs);
-  const state = { ...prev, tabs: { ...prev.tabs } };
+  // closeTried is carried over deliberately: a reset of the observation clocks
+  // must not hand a tab a second close attempt.
+  const state = { ...prev, tabs: { ...prev.tabs }, closeTried: { ...prev.closeTried } };
   let globalReset = null;
   if (state.lastScan != null && now < state.lastScan) globalReset = "clock-backwards";
   else if (state.lastScan != null && now - state.lastScan > MAX_GAP_MS) globalReset = "observation-gap";
@@ -235,6 +245,10 @@ export function observe(prev, snap, now, opts = {}) {
     }
   }
   for (const id of Object.keys(state.tabs)) if (!seen.has(id)) delete state.tabs[id];
+  // A reservation is scoped to a tab that still exists. Once the tab is gone
+  // (the close worked, or someone closed it), the entry goes with it, so a
+  // later tab that happens to reuse the id starts clean.
+  for (const id of Object.keys(state.closeTried)) if (!seen.has(id)) delete state.closeTried[id];
   state.lastScan = now;
   return { state, rows, globalReset };
 }

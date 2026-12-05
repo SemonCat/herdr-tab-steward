@@ -53,8 +53,10 @@ A **canary** install observes and records proof but can never act.
 
   Arming is either declarative (`allowClose: true` **and** `autoClose: true`, optionally `armId`) or the two-click control. Each arm owns its close clocks: a new `armId`, a re-arm, or a switch between the two ways starts them over, even with no pass in between.
 
-  Every gate is re-proved fresh before `run("tab.close", {id})`, which runs without `confirmed`. The Core row set, the root gate and `pgrep` are re-checked *after* the slow preflights, as the last awaits before the synchronous App check — a narrow window, not an atomic compare-and-close. The result is verified via `spaces()`/`terminals()`. An ambiguous result is never retried.
-- **Monitor** (`monitor: true`): an active install also writes `.monitor.json`, the canary's proof plus `armed`/`armedPasses` and the action counts (`actionAttempts`, `actionsCompleted`, `actionsRefused`, `closeAttempts`, `closesCompleted`). Same state file, no behaviour change.
+  Every gate is re-proved fresh before `run("tab.close", {id})`, which runs without `confirmed`. Order at the end: Core row set + root gate + `pgrep` again, then the attempt is reserved (CAS), then one last screen hash/prompt read, then no await at all — just the synchronous App compare and the command. A narrow window, not an atomic compare-and-close. The result is verified via `spaces()`/`terminals()`, and only a verified close counts as done.
+- **One attempt per tab**: the reservation lives in `state.closeTried[<tab id>]` and survives reloads, clock resets and arm changes, so an ambiguous close is never retried. It is dropped when the tab is gone. Aborting after the reservation (a late draft) spends the attempt on purpose — it can only suppress a close.
+- **Monitor** (`monitor: true`): an active install also writes `.monitor.json`, the canary's proof plus `armed`/`armedPasses` and the action counts (`actionAttempts`, `actionsCompleted`, `actionsRefused`, `closeAttempts`, `closesCompleted`). `armed` is the effective arm, so a manual settle pass still reports it. Same state file, no behaviour change.
+- **Accepted is not verified**: a settle "ok" means Herdr accepted the command; a close "ok" means the tab was then observed gone. The panel wording says which.
 - **Canary** (`canary: true`):
   - it ignores stored modes, `allowClose` and the arm, and refuses all actions
   - it uses `.canary-state.json`, so it never primes production
@@ -75,7 +77,7 @@ A **canary** install observes and records proof but can never act.
   - `closeBlockers` (static close gates), `promptMatches` (exact last line), `programName`, `SHELLS`
 - `adapter.js`:
   - `collect` reads the App, `hc ls`, `hc get` per terminal, `hc read` per pane (hashed at once), and `pgrep -P` for designated roots
-  - `runPass` observes, keeps a per-tab `closeFirst` only while armed and gated (dropped when `state.armSig` is not this arm), saves with CAS, then runs at most one action after fresh Core/screen/pgrep/state/Core-again/App checks
+  - `runPass` observes, keeps a per-tab `closeFirst` only while armed and gated (dropped when `state.armSig` is not this arm, or when `state.closeTried` already holds the tab), saves with CAS, then runs at most one action after fresh Core/screen/pgrep/state/Core-again/pgrep-again/reserve/screen-again/App checks
   - `pass` wraps it and writes the proof once, after the pass, so the action outcome is in it
   - `recordProof`/`parseProof` maintain the canary and monitor proof files
 
@@ -84,7 +86,8 @@ A **canary** install observes and records proof but can never act.
 - `hc ls --json` is bare in hc 0.1.23. Labels, parents, pid, argv and foreground come only from `hc get`.
 - Designation and the prompt are **Core** labels. App-only labels are not designation. Never infer "no draft" from a prompt sigil.
 - Only allow close to start counting after arming (`closeFirst`). Otherwise enabling close would consume weeks of report-only history at once. The same applies to a *second* arm: without `armSig` in the state, disarming and re-arming between two samples would silently keep the first arm's clock.
-- `tab.close` without `confirmed` may leave the tab in place if Herdr asks the person first. That is "unverified": record the attempt and never retry it.
+- `tab.close` without `confirmed` may leave the tab in place if Herdr asks the person first. That is "unverified": the attempt is already reserved on disk, so no copy retries it.
+- A pass must belong to one arm from start to finish. `main.js` captures `armSig` at tick entry and `allowed("close")` compares it again, or a disarm and re-arm mid-pass would let the new arm spend the old one's time.
 - After a crash only the last saved sample and the 150 s rule apply. The in-memory failure flag and the close-attempt set are lost.
 - `lastPass - firstPass` in the canary proof is wall time. Sleep and quits show up as gaps.
 
@@ -97,6 +100,8 @@ A **canary** install observes and records proof but can never act.
   - armed time not spending report-only history, and a new arm not spending the old arm's
   - the declarative `allowClose`+`autoClose` conjunction, and `armId`
   - late Core-only pins, lost designations and new children during the last state read
-  - unverified closes never retried, and the monitor proof's action counts
+  - a draft typed after the second `pgrep`
+  - unverified closes never retried, across a reload, a clock reset and a re-arm
+  - an arm change while a pass is in flight, and the monitor proof's action counts
   - canary passes never acting, using separate files, and writing integer-only proof
 - With default props, no command ever runs, and no close control is shown.

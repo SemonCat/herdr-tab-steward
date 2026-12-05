@@ -468,3 +468,81 @@ test("a canary never reports itself armed, whatever it is asked to do", async ()
   assert.equal(p.actionAttempts, 0);
   assert.equal(p.closeAttempts, 0);
 });
+
+// ---------- the screen is proved once more, after the second pgrep ----------
+
+test("close aborts when a draft is typed after the second pgrep, and is never retried", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true });
+  // Three pgreps in an acting pass: the snapshot, the first recheck, the
+  // second recheck. Type a draft right after the last one.
+  let n = 0;
+  const realExec = api.exec;
+  api.exec = async (...a) => { const r = await realExec(...a); if (++n === 3) w.screens.t1 += "rm -rf build"; return r; };
+  const r = await at(api, T0 + TH, { closeArmed: true });
+  assert.equal(n, 3, "the close path runs pgrep twice after the snapshot");
+  assert.equal(r.action.kind, "close");
+  assert.equal(r.action.why, "screen-changed");
+  assert.deepEqual(api.calls.run, []);
+  // The attempt was already reserved, so this tab is done: aborting early can
+  // only suppress a close.
+  api.exec = realExec;
+  w.screens.t1 = w.screens.t1.replace("rm -rf build", "");
+  const r2 = await run(api, T0 + TH + MAX_GAP_MS, T0 + 3 * TH, { closeArmed: true });
+  assert.deepEqual(api.calls.run, []);
+  assert.ok(row(r2, "tA").closeBlockers.includes("close-attempted"));
+});
+
+// ---------- the reservation is durable ----------
+
+test("an ambiguous close is not retried after a reload, a clock reset or a re-arm", async () => {
+  const w = designate(world());
+  w.applyClose = false; // the tab is still there afterwards
+  const api = fakeApi(w);
+  const r = await run(api, T0, T0 + TH, { closeArmed: true, armSig: "arm-1", memory: {} });
+  assert.equal(r.action.why, "unverified");
+  assert.equal(closes(api).length, 1);
+  assert.ok(Number.isFinite(parseState(api.files.get(PATH)).state.closeTried.tA), "reserved on disk");
+
+  // A failed pass resets every clock; the reservation must survive it.
+  const real = api.spaces;
+  api.spaces = () => { throw new Error("x"); };
+  await at(api, T0 + TH + MAX_GAP_MS, { closeArmed: true, armSig: "arm-1", memory: {} });
+  api.spaces = real;
+  assert.ok(Number.isFinite(parseState(api.files.get(PATH)).state.closeTried.tA), "survives a reset");
+
+  // A fresh copy with a new arm: no in-memory record of the attempt at all.
+  const r2 = await run(api, T0 + TH + 2 * MAX_GAP_MS, T0 + 4 * TH, { closeArmed: true, armSig: "arm-2", memory: {} });
+  assert.equal(closes(api).length, 1, "never retried");
+  assert.ok(row(r2, "tA").closeBlockers.includes("close-attempted"));
+  assert.equal(row(r2, "tA").closeIdleMs, 0, "and its close clock does not run");
+});
+
+test("a reservation is dropped once the tab itself is gone, so a reused id starts clean", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  const r = await run(api, T0, T0 + TH, { closeArmed: true });
+  assert.equal(r.action.verified, true);
+  const after = await at(api, T0 + TH + MAX_GAP_MS, { closeArmed: true });
+  assert.equal(parseState(api.files.get(PATH)).state.closeTried.tA, undefined);
+  assert.ok(!after.rows.some((x) => x.id === "tA"));
+});
+
+// ---------- action bookkeeping on a requested settle ----------
+
+test("monitor proof: a manual settle pass still reports the arm, and counts an accepted settle", async () => {
+  const api = fakeApi(designate(world()));
+  await run(api, T0, T0 + TH); // report-only history, no proof file yet
+  const r = await pass(api, { owner: OWNER, path: PATH, proofPath: MON, clock: () => T0 + TH + MAX_GAP_MS,
+    thresholdMs: TH, request: { tabId: "tA" }, closeArmed: false, armed: true, armSig: "arm-1" });
+  assert.equal(r.action.kind, "settle");
+  assert.equal(r.action.ok, true);
+  const p = parseProof(api.files.get(MON));
+  assert.equal(p.armed, true, "the arm is a separate switch; a settle pass does not clear it");
+  assert.equal(p.armedPasses, 1);
+  assert.equal(p.actionAttempts, 1);
+  assert.equal(p.actionsCompleted, 1, "accepted, which for a settle is not a verified outcome");
+  assert.equal(p.closeAttempts, 0);
+  assert.equal(p.closesCompleted, 0);
+});

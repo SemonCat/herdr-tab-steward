@@ -75,6 +75,14 @@ One click disarms either; a layout arm comes back when the panel reloads.
 Each pass takes at most one action in total, and a close comes before an
 auto-settle.
 
+**Auto-close is a switch, not a mode.** An armed auto-close keeps running
+while the mode button still says Report-only — that mode governs settling.
+The panel says so in as many words whenever both are true. Disarming is
+what stops closing, and it takes effect immediately: a pass already in
+flight checks the arm again right before its command, and a pass that
+started under a different arm is stopped even if you re-arm before it gets
+there.
+
 **Each arm is its own arm.** The close clock belongs to the arm that started
 it, recorded in the state file. Re-arming by hand, changing `armId`, or
 switching between a layout arm and a hand arm starts every close clock over
@@ -114,20 +122,44 @@ from the snapshot:
 - a fresh screen read must match both the hash and the prompt
 - a fresh `pgrep` must exit 1
 - the state file is unchanged since this pass saved it (CAS)
-- then, **after** those slow reads, the Core row set and the root gate are compared again and `pgrep` is run again — last, so that a Core-only pin, a withdrawn designation or a new child arriving during the screen or state read is still caught
+- then, **after** those slow reads, the Core row set and the root gate are compared again and `pgrep` is run again, so that a Core-only pin, a withdrawn designation or a new child arriving during the screen or state read is still caught
+- the attempt is reserved in the state file (see below)
+- the screen is then read one last time and must still match the hash and the prompt, so a draft typed during any of those rechecks aborts
 - the pass is still under 30 s old
-- auto-close is still armed
+- auto-close is still armed, and is still the *same* arm this pass started under
 - with no await before the command, the App roster, pins, focus and the tab are unchanged, and another tab (and another unsettled tab) still exists
 
-Herdr offers no compare-and-close, so this is a narrow window, not an atomic
-one: something that changes only in Core during that last `pgrep`, or in the
-moment between it and the command, is not seen.
+Herdr offers no compare-and-close, so a window remains, it is just a narrow
+one. After that last screen read there is no further await: only the
+synchronous App comparison and then the command. Anything that happens
+inside that window — a keystroke, a Core-only pin, a new child — is not
+seen. The mod does not claim otherwise.
 
 Then it runs `run("tab.close", { id })` on the exact tab id, without
 `confirmed`. Afterwards it checks that the tab id is gone from `spaces()`
-and the terminal is no longer live. An unverified or failed close is
-reported and **never retried** by that copy. The mod never uses `hc kill`,
-`space.close`, signals or input.
+and the terminal is no longer live. **Only a verified close is reported as
+done.** The mod never uses `hc kill`, `space.close`, signals or input.
+
+### One attempt per tab, durably
+
+Before the command can be issued, the attempt is written into the state file
+(compare-and-swap) as `closeTried[<tab id>]`. That record outlives everything
+the clocks do not:
+
+- an ambiguous outcome — the command returned, but the tab is still there
+- a crash between the command and its verification
+- a reload, a restart, or a different copy of the mod
+- a reset of the idle clocks, and any change of arm
+
+So a tab that was once attempted is never attempted again while it exists,
+and the panel shows it as `close-attempted`. Because the reservation is
+taken *before* the last screen check, a close that aborts at that final step
+also spends the tab's one attempt. That is deliberate: this record can only
+ever suppress a close, never permit one.
+
+The entry is dropped when the tab itself is gone, so an id that Herdr later
+reuses starts clean. To clear a reservation deliberately, delete the entry
+from the state file (or the file, which also restarts every clock).
 
 ### What this can't establish
 
@@ -215,8 +247,8 @@ and changes no behaviour.
 It holds the fields above, plus what actually happened:
 
 - `mode` is `active`, `armed` says whether auto-close was armed on the last pass, and `armedPasses` counts the armed ones
-- `actionAttempts` and `actionsCompleted`: commands issued, and commands that verified
-- `closeAttempts` and `closesCompleted`: the same for closes only. A close that could not be verified counts as an attempt and not as a completion, and is never retried.
+- `actionAttempts` and `actionsCompleted`: commands issued, and commands that came back accepted
+- `closeAttempts` and `closesCompleted`: the same for closes only — and `closesCompleted` is the stronger claim, since a close counts only once the tab is **verified** gone. A settle counts as completed when Herdr accepted it, which is not a verification that anything was hidden. A close that could not be verified counts as an attempt and not as a completion, and is never retried.
 - `actionsRefused`: actions a guard stopped before any command ran
 
 Like the canary proof, it holds only integers, epoch-millisecond times and

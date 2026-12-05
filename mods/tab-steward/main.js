@@ -63,16 +63,22 @@ export default class TabSteward extends View {
     if (this.busy) return;
     if (this.canary && request) return; // clicks never act in a canary
     this.busy = true;
+    // The arm this pass belongs to. A disarm and re-arm while it is in flight
+    // makes a new arm, which must not spend the old arm's observed time.
+    const armSig = this.armSig;
+    const armed = this.closeArmed;
     if (request) { this.note = "Settling: rechecking…"; cx.notify(); }
     cx.spawn(async (cx) => {
       try {
         this.result = await pass(api, {
           owner: this.owner, path: this.path, clock: () => Date.now(), thresholdMs: this.threshold,
           canary: this.canary, proofPath: this.proofPath,
-          request, autoSettle: !request && this.mode === "auto", closeArmed: !request && this.closeArmed,
-          armSig: this.armSig, memory: this.memory,
-          // Read again right before the command: switching modes mid-pass stops it.
-          allowed: (kind) => !this.canary && (kind === "close" ? this.allowClose && this.closeArmed
+          request, autoSettle: !request && this.mode === "auto", closeArmed: !request && armed,
+          armSig, armed, memory: this.memory,
+          // Read again right before the command: switching modes mid-pass stops
+          // it, and so does any change of arm since this pass started.
+          allowed: (kind) => !this.canary && (kind === "close"
+            ? this.allowClose && this.closeArmed && this.armSig === armSig
             : request ? this.mode !== "report" : this.mode === "auto"),
           log: (line) => console.log(line),
         });
@@ -80,8 +86,10 @@ export default class TabSteward extends View {
         this.result = { error: "scan-failed", rows: [] };
       }
       const a = this.result.action;
-      if (a && a.kind === "close") this.note = a.ok ? "Closed one designated idle shell tab." : `Close not done: ${a.why}.`;
-      else if (a) this.note = a.ok ? "Settled one tab (still running)." : `Not settled: ${a.why}.`;
+      // A close says "ok" only after the tab is verified gone; a settle says
+      // "ok" when Herdr accepted the command, which is not the same thing.
+      if (a && a.kind === "close") this.note = a.ok ? "Closed one designated idle shell tab (verified)." : `Close not done: ${a.why}.`;
+      else if (a) this.note = a.ok ? "Settle accepted for one tab (still running)." : `Not settled: ${a.why}.`;
       this.busy = false;
       cx.notify();
     });
@@ -164,6 +172,9 @@ export default class TabSteward extends View {
             cx.notify();
           }, this.mode !== "report")))
       .when(!!closeCtl, (el) => el.child(h_flex().text_size(11).child(closeCtl)))
+      // Auto-close is not a mode: Report-only does not hold it back.
+      .when(this.closeArmed && this.mode === "report", (el) => el.child(div().text_color(t.blocked).text_size(11)
+        .child("Auto-close is armed and stays armed in Report-only: it is a separate switch, not a mode.")))
       .when(this.canary, (el) => el.child(div().text_color(t.dim).text_size(11)
         .child(`Canary: never acts. Proof: ${CANARY_PROOF_FILE}`)))
       .when(this.monitor, (el) => el.child(div().text_color(t.dim).text_size(11)
