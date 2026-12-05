@@ -41,7 +41,10 @@ optional.
 | Prop | Default | Meaning |
 |---|---|---|
 | `idleHours` | `168` | The observed-idle threshold. Clamped to 1–720. Anything that isn't a finite number means 168. |
-| `allowClose` | `false` | Must be exactly `true` before auto-close can even be armed in the panel. |
+| `allowClose` | `false` | Must be exactly `true` before auto-close can be armed at all. |
+| `autoClose` | `false` | Exactly `true` **and** `allowClose: true`: arms auto-close from the layout, with no clicking. Either one alone does nothing. |
+| `armId` | *(none)* | Names this arm. Changing it starts the close clocks over, so a new rollout never inherits an older arm's observed time. |
+| `monitor` | `false` | Exactly `true`: an active install also keeps a health proof file (see below). |
 | `canary` | `false` | Exactly `true`: a forced report-only install (see below). Overrides everything else. |
 | `canaryIdleHours` | `1` | The threshold used only in canary mode, so candidates show up quickly during a short rollout. Clamped to 1–720. |
 
@@ -62,10 +65,22 @@ closes anything.
 | Manual settle | Adds **Show** (`tab.select`) and **Settle** (`tab.settle {id}`) to actionable rows. |
 | Auto-settle | Same as Manual, plus at most one settle per pass: the actionable tab that has been idle longest. |
 
-**Auto-close** is separate. It appears only with `allowClose: true`. To arm
-it, click "Auto-close: off", then "Confirm: auto-close designated idle
-shells" within 20 s. One click disarms it. Each pass takes at most one
-action in total, and a close comes before an auto-settle.
+**Auto-close** is separate, and never a step in that cycle. It can be armed
+two ways, both needing `allowClose: true`:
+
+- **From the layout:** `allowClose: true, autoClose: true`. Both must be exactly `true`. The panel then starts armed and shows "Auto-close armed (layout) · disarm".
+- **By hand:** click "Auto-close: off", then "Confirm: auto-close designated idle shells" within 20 s.
+
+One click disarms either; a layout arm comes back when the panel reloads.
+Each pass takes at most one action in total, and a close comes before an
+auto-settle.
+
+**Each arm is its own arm.** The close clock belongs to the arm that started
+it, recorded in the state file. Re-arming by hand, changing `armId`, or
+switching between a layout arm and a hand arm starts every close clock over
+— including when the panel was disarmed and re-armed between two samples,
+with nothing observed in between. Give each rollout its own `armId` if you
+want to be sure no earlier armed time carries over.
 
 ## Auto-close: what qualifies
 
@@ -99,9 +114,14 @@ from the snapshot:
 - a fresh screen read must match both the hash and the prompt
 - a fresh `pgrep` must exit 1
 - the state file is unchanged since this pass saved it (CAS)
+- then, **after** those slow reads, the Core row set and the root gate are compared again and `pgrep` is run again — last, so that a Core-only pin, a withdrawn designation or a new child arriving during the screen or state read is still caught
 - the pass is still under 30 s old
 - auto-close is still armed
 - with no await before the command, the App roster, pins, focus and the tab are unchanged, and another tab (and another unsettled tab) still exists
+
+Herdr offers no compare-and-close, so this is a narrow window, not an atomic
+one: something that changes only in Core during that last `pgrep`, or in the
+moment between it and the command, is not seen.
 
 Then it runs `run("tab.close", { id })` on the exact tab id, without
 `confirmed`. Afterwards it checks that the tab id is gone from `spaces()`
@@ -173,7 +193,8 @@ bounded non-negative integers and epoch-millisecond times:
 - `observations`: tab samples in total
 - cumulative counts: `protectedObservations`, `reviewOnlyObservations` (unknown or unverifiable), `resetObservations` (skipped or restarted), `candidateObservations`, `settleEligibleObservations`, `closeGateObservations`
 - `last`, the same counts from the latest pass
-- `maxCandidates`, `thresholdMs`, and `actionAttempts`, which is always 0
+- `maxCandidates` and `thresholdMs`
+- `mode` (`report-only-canary`), `armed` (always `false` here), `armedPasses`, and the action counts `actionAttempts`, `actionsCompleted`, `actionsRefused`, `closeAttempts`, `closesCompleted` — all forced to 0 in a canary
 
 It holds no names, labels, paths, ids or screen text.
 
@@ -183,6 +204,24 @@ sampling. They show up as `gapsOverLimit` and `maxGapMs`, not as an error.
 A rolling multi-day validation should be monitored from outside the mod.
 Passing a canary does **not** enable auto-close; that still needs
 `allowClose` and the in-panel arm.
+
+## Monitor: a health proof for an active install
+
+`props: { "monitor": true }` keeps the same proof file for an install that
+*can* act, at `<appHome>/mods/tab-steward/.monitor.json`. It observes
+production state as usual — unlike a canary, it has no separate state file
+and changes no behaviour.
+
+It holds the fields above, plus what actually happened:
+
+- `mode` is `active`, `armed` says whether auto-close was armed on the last pass, and `armedPasses` counts the armed ones
+- `actionAttempts` and `actionsCompleted`: commands issued, and commands that verified
+- `closeAttempts` and `closesCompleted`: the same for closes only. A close that could not be verified counts as an attempt and not as a completion, and is never retried.
+- `actionsRefused`: actions a guard stopped before any command ran
+
+Like the canary proof, it holds only integers, epoch-millisecond times and
+two flags — no ids, names, paths, commands or screen text — and
+`lastPass - firstPass` is wall time, not observed time.
 
 ## Privacy
 

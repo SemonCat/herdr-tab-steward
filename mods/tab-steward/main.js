@@ -5,7 +5,7 @@ import {
   spaces, panes, agents, terminals, focused, machines, theme,
 } from "herdr";
 import { SCAN_MS, HOUR, idleHoursToMs } from "./policy.js";
-import { STATE_FILE, CANARY_STATE_FILE, CANARY_PROOF_FILE, pass } from "./adapter.js";
+import { STATE_FILE, CANARY_STATE_FILE, CANARY_PROOF_FILE, MONITOR_PROOF_FILE, pass } from "./adapter.js";
 
 const api = { spaces, panes, agents, terminals, focused, machines, hc, exec, run, readTextFile, writeTextFile };
 const MODE_KEY = "tab-steward.mode";
@@ -29,6 +29,12 @@ export default class TabSteward extends View {
     this.threshold = this.canary ? idleHoursToMs(props?.canaryIdleHours, 1) : idleHoursToMs(props?.idleHours);
     // props.allowClose === true is required before auto-close can even be armed.
     this.allowClose = !this.canary && props?.allowClose === true;
+    // props.monitor === true: an active install keeps the same health proof.
+    this.monitor = !this.canary && props?.monitor === true;
+    // Declarative opt-in: BOTH allowClose and autoClose exactly true. props.armId
+    // names this arm, so a new one never inherits an older arm's observed time.
+    this.declaredClose = this.allowClose && props?.autoClose === true;
+    this.armId = typeof props?.armId === "string" && props.armId !== "" ? props.armId : null;
     this.owner = `copy-${Math.random().toString(36).slice(2)}`;
     this.result = null;
     this.memory = {}; // survives failed state writes; remembers close attempts (never retried)
@@ -37,11 +43,18 @@ export default class TabSteward extends View {
     this.arming = 0;
     const saved = localStorage.getItem(MODE_KEY);
     this.mode = this.canary ? "report" : MODES.includes(saved) ? saved : "report";
-    this.closeArmed = this.allowClose && localStorage.getItem(CLOSE_KEY) === "armed";
+    // The layout's declarative arm wins at init; the two-click control still
+    // arms (and disarms, until this panel reloads) an install without it.
+    const stored = localStorage.getItem(CLOSE_KEY);
+    const storedArmed = stored === "armed" || (typeof stored === "string" && stored.startsWith("armed:"));
+    this.closeArmed = this.declaredClose || (this.allowClose && storedArmed);
+    this.armSig = !this.closeArmed ? null : this.declaredClose ? `props:${this.armId ?? "default"}` : stored;
     this.checkMode = checking();
     if (this.checkMode) return; // herdr-app check: no scans, no file writes.
     this.path = `${appHome()}/${this.canary ? CANARY_STATE_FILE : STATE_FILE}`;
-    this.proofPath = this.canary ? `${appHome()}/${CANARY_PROOF_FILE}` : null;
+    const proof = this.canary ? CANARY_PROOF_FILE : this.monitor ? MONITOR_PROOF_FILE : null;
+    this.proofPath = proof ? `${appHome()}/${proof}` : null;
+    this.proofFile = proof;
     cx.timer.every(SCAN_MS, (cx) => this.tick(cx, null));
     this.tick(cx, null);
   }
@@ -57,7 +70,7 @@ export default class TabSteward extends View {
           owner: this.owner, path: this.path, clock: () => Date.now(), thresholdMs: this.threshold,
           canary: this.canary, proofPath: this.proofPath,
           request, autoSettle: !request && this.mode === "auto", closeArmed: !request && this.closeArmed,
-          memory: this.memory,
+          armSig: this.armSig, memory: this.memory,
           // Read again right before the command: switching modes mid-pass stops it.
           allowed: (kind) => !this.canary && (kind === "close" ? this.allowClose && this.closeArmed
             : request ? this.mode !== "report" : this.mode === "auto"),
@@ -103,8 +116,11 @@ export default class TabSteward extends View {
   closeControl(t) {
     if (!this.allowClose) return null;
     if (this.closeArmed) {
-      return this.button("close-disarm", "Auto-close armed · disarm", t, (_e, cx) => {
+      const label = this.declaredClose ? "Auto-close armed (layout) · disarm" : "Auto-close armed · disarm";
+      return this.button("close-disarm", label, t, (_e, cx) => {
+        // Takes effect before the next command: allowed() is read right before it.
         this.closeArmed = false;
+        this.armSig = null;
         localStorage.setItem(CLOSE_KEY, "off");
         cx.notify();
       }, true);
@@ -113,7 +129,10 @@ export default class TabSteward extends View {
       return this.button("close-arm-confirm", "Confirm: auto-close designated idle shells", t, (_e, cx) => {
         this.arming = 0;
         this.closeArmed = true;
-        localStorage.setItem(CLOSE_KEY, "armed");
+        // A fresh token: re-arming starts the close clocks over, even if no
+        // pass was observed while it was off.
+        this.armSig = `armed:${Math.random().toString(36).slice(2)}`;
+        localStorage.setItem(CLOSE_KEY, this.armSig);
         cx.notify();
       }, true);
     }
@@ -147,6 +166,8 @@ export default class TabSteward extends View {
       .when(!!closeCtl, (el) => el.child(h_flex().text_size(11).child(closeCtl)))
       .when(this.canary, (el) => el.child(div().text_color(t.dim).text_size(11)
         .child(`Canary: never acts. Proof: ${CANARY_PROOF_FILE}`)))
+      .when(this.monitor, (el) => el.child(div().text_color(t.dim).text_size(11)
+        .child(`Health proof: ${MONITOR_PROOF_FILE}`)))
       .child(div().text_color(t.muted).child(status))
       .child(div().text_color(t.dim).text_size(11)
         .child("Sampled about once a minute. Not proof that nobody typed or read anything. Settle hides a tab; it keeps running."))

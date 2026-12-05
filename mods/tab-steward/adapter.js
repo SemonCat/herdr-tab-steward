@@ -13,6 +13,8 @@ export const STATE_FILE = "mods/tab-steward/.state.json";
 // Canary installs keep separate files so a dry run never primes a live close.
 export const CANARY_STATE_FILE = "mods/tab-steward/.canary-state.json";
 export const CANARY_PROOF_FILE = "mods/tab-steward/.canary.json";
+// An active install with props.monitor === true keeps the same proof, separate file.
+export const MONITOR_PROOF_FILE = "mods/tab-steward/.monitor.json";
 const CONCURRENCY = 4;
 const SCREEN_CAP = 96;
 const SCREEN_LINES = "40";
@@ -278,22 +280,39 @@ async function save(api, path, state, expected) {
 //   closeArmed: true    — auto-close the longest-idle close-eligible tab, if any
 //   autoSettle: true    — otherwise settle the longest-idle actionable tab, if any
 //   canary: true        — forced report-only: no action at all, plus a proof file
+//   armSig: string      — which arm the close clocks belong to; a different one
+//                         (re-arm, a new armId, a layout change) restarts them,
+//                         even if no pass was observed while disarmed
 //   memory: {}          — kept by the caller across passes
 //   allowed: (kind) => bool — read right before a command (mode still permits it)
 // A failed pass (Herdr data unavailable, clock backwards, too slow) breaks
 // continuity: the next good pass restarts every clock, even within 150 s.
 // Any action needs this pass's observation saved (CAS) and a fresh Core and
 // App read that match it; a close also re-proves its shell gates fresh.
-export async function pass(api, {
+// The proof file (canary or monitor) is written once per pass, after the pass
+// has finished, so it can record what the action actually did.
+export async function pass(api, options) {
+  const r = await runPass(api, options);
+  const { write = true, proofPath = null, canary = false, closeArmed = false } = options;
+  if (write && proofPath && !r.passive) {
+    r.proof = await recordProof(api, proofPath, {
+      t0: r.t0, rows: r.rows, saved: r.saved, error: r.error ?? null, threshold: r.threshold,
+      canary, armed: !canary && closeArmed, action: r.action,
+    });
+  }
+  return r;
+}
+
+export async function runPass(api, {
   owner, path, clock, thresholdMs, write = true, request = null, autoSettle = false, closeArmed = false,
-  canary = false, proofPath = null, memory = {}, allowed = () => true, log = () => {},
+  canary = false, proofPath = null, armSig = null, memory = {}, allowed = () => true, log = () => {},
 }) {
   const threshold = idleThreshold(thresholdMs);
   if (canary) { autoSettle = false; closeArmed = false; }
   const loaded = await loadState(api, path);
   const t0 = clock();
   const prev = loaded.state ?? freshState(t0, opaque(String(Math.random()), String(t0)));
-  const base = { rows: [], problem: loaded.problem, action: null };
+  const base = { rows: [], problem: loaded.problem, action: null, t0, threshold };
   const refuse = (why) => (request ? done(log, "settle", request.tabId, { ok: false, why }) : null);
   if (leaseHeldByOther(prev, owner, t0)) return { ...base, passive: true, action: refuse("another-observer") };
 
@@ -304,7 +323,6 @@ export async function pass(api, {
       const cleared = { ...prev, tabs: {}, lastScan: null, lease: { owner, until: t0 + MAX_GAP_MS } };
       await save(api, path, cleared, loaded.text);
     }
-    if (canary && write && proofPath) await recordCanary(api, proofPath, { t0, error: why, threshold });
     return { ...base, error: why, action: refuse(canary ? "canary" : why) };
   };
   const snap = await collect(api, prev.salt);
@@ -322,10 +340,15 @@ export async function pass(api, {
   // Close authorization has its own clock: it starts only while auto-close is
   // armed and every static close gate holds, so arming never spends time
   // observed before it.
+  // A different arm than the saved clocks belong to starts them over at t0,
+  // exactly as a first arm would: re-arming never inherits earlier armed time,
+  // even when nothing was observed in between.
+  const armChanged = closeArmed && (state.armSig ?? null) !== (armSig ?? null);
+  state.armSig = closeArmed ? armSig ?? null : null;
   for (const r of rows) {
     const rec = state.tabs[r.id];
     r.closeBlockers = closeBlockers(snap, r);
-    if (closeArmed && !r.closeBlockers.length) rec.closeFirst ??= t0;
+    if (closeArmed && !r.closeBlockers.length) { if (armChanged) rec.closeFirst = t0; else rec.closeFirst ??= t0; }
     else delete rec.closeFirst;
     r.closeIdleMs = rec.closeFirst == null ? 0 : t0 - rec.closeFirst;
     r.closeEligible = closeArmed && r.actionable && !r.closeBlockers.length && r.closeIdleMs >= threshold;
@@ -334,8 +357,7 @@ export async function pass(api, {
   const savedText = serializeState(state);
   const saved = write ? await save(api, path, state, loaded.text) : false;
   if (saved) memory.resetPending = false;
-  const result = { rows, state, saved, globalReset, problem: loaded.problem, action: null };
-  if (canary && write && proofPath) result.canary = await recordCanary(api, proofPath, { t0, rows, saved, threshold });
+  const result = { rows, state, saved, globalReset, problem: loaded.problem, action: null, t0, threshold };
 
   let target = null, kind = "settle";
   if (request) target = rows.find((r) => r.id === request.tabId) ?? { missing: request.tabId };
@@ -378,6 +400,21 @@ export async function pass(api, {
   }
   // Nobody invalidated or advanced the observation since we saved it.
   if ((await loadState(api, path)).text !== savedText) return stop("state-changed");
+
+  if (kind === "close") {
+    // Each slow preflight above (screen read, pgrep, state read) leaves a
+    // window in which a Core-only pin, a lost designation or a new child could
+    // arrive, none of which the synchronous App check below can see. Re-prove
+    // the Core facts and the children last, after the slow awaits. This
+    // narrows that window; it is not an atomic compare-and-close.
+    const fc2 = await freshCore(api);
+    if (!fc2) return stop("core-inventory-incomplete");
+    if (coreView(fc2.keys, fc2.details, focus) !== coreView(snap.core.keys, snap.core.details, focus)) return stop("core-moved");
+    const d2 = fc2.details.get(root)?.d;
+    if (!d2 || !rootGate(d2)) return stop("root-gate");
+    const kids2 = await hasChildren(api, d2.pid);
+    if (kids2 !== false) return stop(kids2 ? "child-processes" : "children-unknown");
+  }
 
   // Final look, with no await between it and the command.
   const t2 = clock();
@@ -427,12 +464,15 @@ function rootGate(d) {
     isObj(fg) && fg.pid === d.pid && SHELLS.has(fg.name) && programName(argv0) === fg.name;
 }
 
-// ---- canary proof: small, standalone, integers and times only ----
+// ---- health proof: small, standalone, integers, times and flags only ----
+// Used by a canary (forced report-only) and by an active install with
+// props.monitor === true, which additionally reports arm and action outcomes.
 
 const PROOF_VERSION = 1;
 const COUNTERS = ["passes", "savedPasses", "unsavedPasses", "failedPasses", "slowPasses", "clockBackwardPasses",
   "gapsOverLimit", "observations", "protectedObservations", "reviewOnlyObservations", "resetObservations",
-  "candidateObservations", "settleEligibleObservations", "closeGateObservations", "actionAttempts"];
+  "candidateObservations", "settleEligibleObservations", "closeGateObservations", "actionAttempts",
+  "actionsCompleted", "actionsRefused", "closeAttempts", "closesCompleted", "armedPasses"];
 const LAST = ["tabs", "protected", "reviewOnly", "reset", "candidates", "settleEligible", "closeGatesPassed"];
 const safeInt = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
 const add = (a, b) => Math.min(Number.MAX_SAFE_INTEGER, safeInt(a) + safeInt(b));
@@ -440,7 +480,8 @@ const add = (a, b) => Math.min(Number.MAX_SAFE_INTEGER, safeInt(a) + safeInt(b))
 export function parseProof(text) {
   const v = typeof text === "string" ? parseJson(text) : undefined;
   if (!isObj(v) || v.version !== PROOF_VERSION) return null;
-  const out = { version: PROOF_VERSION, mode: "report-only-canary", thresholdMs: safeInt(v.thresholdMs),
+  const out = { version: PROOF_VERSION, mode: v.mode === "active" ? "active" : "report-only-canary",
+    armed: v.armed === true, thresholdMs: safeInt(v.thresholdMs),
     firstPass: Number.isFinite(v.firstPass) ? v.firstPass : null, lastPass: Number.isFinite(v.lastPass) ? v.lastPass : null,
     maxGapMs: safeInt(v.maxGapMs), maxCandidates: safeInt(v.maxCandidates), last: {} };
   for (const k of COUNTERS) out[k] = safeInt(v[k]);
@@ -452,12 +493,15 @@ function emptyProof() {
   return parseProof(JSON.stringify({ version: PROOF_VERSION }));
 }
 
-async function recordCanary(api, proofPath, { t0, rows = null, saved = false, error = null, threshold }) {
+async function recordProof(api, proofPath, { t0, rows = null, saved = false, error = null, threshold, canary = false, armed = false, action = null }) {
   let text = null;
   try { text = await api.readTextFile(proofPath); } catch { text = null; }
   const p = parseProof(text) ?? emptyProof();
+  p.mode = canary ? "report-only-canary" : "active";
+  p.armed = armed;
   p.thresholdMs = safeInt(threshold);
   p.passes = add(p.passes, 1);
+  if (armed) p.armedPasses = add(p.armedPasses, 1);
   if (error) {
     p.failedPasses = add(p.failedPasses, 1);
     if (error === "pass-too-slow") p.slowPasses = add(p.slowPasses, 1);
@@ -490,7 +534,27 @@ async function recordCanary(api, proofPath, { t0, rows = null, saved = false, er
     p.closeGateObservations = add(p.closeGateObservations, n.closeGatesPassed);
     if (n.candidates > p.maxCandidates) p.maxCandidates = n.candidates;
   }
-  p.actionAttempts = 0; // a canary never acts
+  // Action outcomes. "attempted" means a command was actually issued.
+  if (action) {
+    const attempted = action.attempted === true || action.ok === true || action.why === "command-failed";
+    if (attempted) {
+      p.actionAttempts = add(p.actionAttempts, 1);
+      if (action.kind === "close") p.closeAttempts = add(p.closeAttempts, 1);
+      if (action.ok === true) {
+        p.actionsCompleted = add(p.actionsCompleted, 1);
+        if (action.kind === "close") p.closesCompleted = add(p.closesCompleted, 1);
+      }
+    } else {
+      p.actionsRefused = add(p.actionsRefused, 1);
+    }
+  }
+  if (canary) { // a canary never acts, whatever else happened
+    p.actionAttempts = 0;
+    p.closeAttempts = 0;
+    p.closesCompleted = 0;
+    p.actionsCompleted = 0;
+    p.armedPasses = 0;
+  }
   try { await api.writeTextFile(proofPath, JSON.stringify(p, null, 1) + "\n", text); } catch { /* CAS lost: the next pass counts again */ }
   return p;
 }

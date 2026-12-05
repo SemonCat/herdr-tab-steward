@@ -169,3 +169,75 @@ test("canary overrides stored modes and allowClose, shows the proof path, and cl
   assert.match(texts(tree).join("|"), /mods\/tab-steward\/\.canary\.json/);
   assert.deepEqual(globalThis.__herdr.runs, []);
 });
+
+// ---------- declarative activation (layout props) and the monitor proof ----------
+
+function click(el, id) {
+  if (el.clicks[id]) return el.clicks[id];
+  for (const k of el.kids) { const f = click(k, id); if (f) return f; }
+  return null;
+}
+
+test("declarative auto-close needs allowClose AND autoClose exactly true", async () => {
+  localStorage.m.clear();
+  assert.equal((await fresh({ autoClose: true })).closeArmed, false, "autoClose alone arms nothing");
+  assert.equal((await fresh({ allowClose: true, autoClose: "true" })).closeArmed, false, "a string is not true");
+  assert.equal((await fresh({ allowClose: true, autoClose: 1 })).closeArmed, false, "1 is not true");
+  assert.equal((await fresh({ allowClose: true })).closeArmed, false, "allowClose alone only offers the control");
+  const v = await fresh({ allowClose: true, autoClose: true });
+  assert.equal(v.closeArmed, true);
+  assert.equal(v.armSig, "props:default");
+  assert.ok(ids(v.render(fakeCx([]))).includes("close-disarm"));
+  assert.match(texts(v.render(fakeCx([]))).join("|"), /Auto-close armed \(layout\)/);
+});
+
+test("props.armId names the arm, so a new one inherits no earlier armed time", async () => {
+  localStorage.m.clear();
+  const a = await fresh({ allowClose: true, autoClose: true, armId: "rollout-1" });
+  const b = await fresh({ allowClose: true, autoClose: true, armId: "rollout-2" });
+  assert.equal(a.armSig, "props:rollout-1");
+  assert.equal(b.armSig, "props:rollout-2");
+  assert.notEqual(a.armSig, b.armSig);
+  const c = await fresh({ allowClose: true, autoClose: true, armId: "" });
+  assert.equal(c.armSig, "props:default", "an empty armId is no armId");
+});
+
+test("canary forces the declarative arm and the monitor proof off", async () => {
+  localStorage.m.clear();
+  const v = await fresh({ canary: true, allowClose: true, autoClose: true, armId: "x", monitor: true });
+  assert.equal(v.allowClose, false);
+  assert.equal(v.closeArmed, false);
+  assert.equal(v.armSig, null);
+  assert.equal(v.monitor, false);
+  assert.match(v.proofPath, /\.canary\.json$/);
+  assert.ok(!ids(v.render(fakeCx([]))).some((i) => i.startsWith("close-")));
+});
+
+test("the two-click arm issues a fresh arm token; disarming clears it", async () => {
+  localStorage.m.clear();
+  const v = await fresh({ allowClose: true });
+  v.arming = Date.now() + 10000;
+  click(v.render(fakeCx([])), "close-arm-confirm")(null, fakeCx([]));
+  assert.equal(v.closeArmed, true);
+  const first = v.armSig;
+  assert.match(first, /^armed:/);
+  assert.equal(localStorage.getItem("tab-steward.autoclose"), first);
+  // Disarm, then arm again: a different token, so the close clocks restart.
+  click(v.render(fakeCx([])), "close-disarm")(null, fakeCx([]));
+  assert.equal(v.closeArmed, false);
+  assert.equal(v.armSig, null);
+  assert.equal(localStorage.getItem("tab-steward.autoclose"), "off");
+  v.arming = Date.now() + 10000;
+  click(v.render(fakeCx([])), "close-arm-confirm")(null, fakeCx([]));
+  assert.notEqual(v.armSig, first, "re-arming is a new arm");
+});
+
+test("props.monitor adds the active health proof file; it is off by default", async () => {
+  localStorage.m.clear();
+  assert.equal((await fresh({})).proofPath, null);
+  const v = await fresh({ monitor: true });
+  assert.equal(v.monitor, true);
+  assert.match(v.proofPath, /\.monitor\.json$/);
+  assert.match(v.path, /\.state\.json$/, "monitor observes production state, unlike a canary");
+  assert.match(texts(v.render(fakeCx([]))).join("|"), /mods\/tab-steward\/\.monitor\.json/);
+});

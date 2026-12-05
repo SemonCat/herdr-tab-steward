@@ -71,7 +71,7 @@ export function opaque(salt, text) {
 }
 
 export function freshState(_now, salt) {
-  return { version: STATE_VERSION, salt, lastScan: null, lease: null, thresholdMs: null, tabs: {} };
+  return { version: STATE_VERSION, salt, lastScan: null, lease: null, thresholdMs: null, armSig: null, tabs: {} };
 }
 
 // Accept only a state we fully understand; anything else is treated as absent.
@@ -90,6 +90,8 @@ export function parseState(text) {
     if (r.closeFirst != null && !(Number.isFinite(r.closeFirst) && r.closeFirst >= r.first && r.closeFirst <= r.last)) delete r.closeFirst;
   }
   if (!Number.isFinite(v.thresholdMs)) v.thresholdMs = null;
+  // Which arm the saved close clocks belong to; anything else means "not this one".
+  if (typeof v.armSig !== "string") v.armSig = null;
   if (v.lease && (typeof v.lease.owner !== "string" || !Number.isFinite(v.lease.until))) v.lease = null;
   return { state: v, problem: null };
 }

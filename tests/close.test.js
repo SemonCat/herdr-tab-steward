@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MAX_GAP_MS, SCAN_MS, HOUR, parseState, promptMatches, programName } from "../mods/tab-steward/policy.js";
-import { pass, parseProof, STATE_FILE, CANARY_STATE_FILE, CANARY_PROOF_FILE } from "../mods/tab-steward/adapter.js";
+import { pass, parseProof, STATE_FILE, CANARY_STATE_FILE, CANARY_PROOF_FILE, MONITOR_PROOF_FILE } from "../mods/tab-steward/adapter.js";
 import { T0, world, fakeApi, rich } from "./fake-herdr.js";
 
 const PATH = `/synthetic-home/${STATE_FILE}`;
@@ -314,4 +314,157 @@ test("canary proof: malformed file restarts counters; CAS loss does not overwrit
   api.readTextFile = realRead;
   assert.equal(parseProof(api.files.get(PROOF)).passes, 1);
   assert.equal(parseState(api.files.get(CPATH)).state.lease.owner, OWNER);
+});
+
+// ---------- arm identity: re-arming never inherits observed armed time ----------
+
+test("the same arm keeps its close clock across passes", async () => {
+  const api = fakeApi(designate(world()));
+  const r = await run(api, T0, T0 + TH, { closeArmed: true, armSig: "arm-1" });
+  assert.equal(r.action.kind, "close");
+  assert.equal(r.action.ok, true);
+});
+
+test("a different arm restarts the close clock, with no disarmed pass in between", async () => {
+  const api = fakeApi(designate(world()));
+  await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true, armSig: "arm-1" });
+  // The panel was disarmed and re-armed between two samples: nothing observed it.
+  const r = await at(api, T0 + TH, { closeArmed: true, armSig: "arm-2" });
+  assert.equal(row(r, "tA").closeIdleMs, 0, "the new arm starts from now");
+  assert.deepEqual(closes(api), []);
+  // The new arm then needs a full threshold of its own.
+  const r2 = await run(api, T0 + TH + MAX_GAP_MS, T0 + 2 * TH, { closeArmed: true, armSig: "arm-2" });
+  assert.equal(r2.action.kind, "close");
+  assert.equal(r2.action.ok, true);
+});
+
+test("naming an arm after an unnamed one restarts the close clock too", async () => {
+  const api = fakeApi(designate(world()));
+  await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true });
+  const r = await at(api, T0 + TH, { closeArmed: true, armSig: "props:rollout-1" });
+  assert.equal(row(r, "tA").closeIdleMs, 0);
+  assert.deepEqual(closes(api), []);
+});
+
+// ---------- the Core/children check comes after the slow preflights ----------
+
+// Mutate while the pass is reading the state file back, i.e. after the fresh
+// Core read, the screen read and pgrep have all already passed.
+const duringFinalStateRead = (mutate) => (w, api) => {
+  const realW = api.writeTextFile;
+  api.writeTextFile = async (...a) => {
+    await realW(...a);
+    if (a[0] !== PATH) return;
+    api.writeTextFile = realW;
+    const realR = api.readTextFile;
+    api.readTextFile = async (p) => { const t = await realR(p); mutate(w); api.readTextFile = realR; return t; };
+  };
+};
+for (const [name, mutate, why] of [
+  ["a Core-only pin arrives", (w) => { w.core[0].labels["herdr.pinned"] = ""; }, "core-moved"],
+  ["the designation is removed", (w) => { delete w.core[0].labels["herdr.disposable"]; }, "core-moved"],
+  ["a Core-only descendant goes live", (w) => { w.core.push(rich("t50", 150, "node", {}, { parent: "t1" })); }, "core-moved"],
+  ["the root gains a foreground job", (w) => { w.core[0].foreground = { pid: 900, name: "vim", argv: ["vim"], cwd: "/synthetic" }; }, "core-moved"],
+  ["a child process starts", (w) => { w.children[101] = true; }, "child-processes"],
+  ["pgrep stops working", (w) => { w.children[101] = undefined; }, "children-unknown"],
+]) {
+  test(`close refused when, during the last state read, ${name} (${why})`, async () => {
+    const w = designate(world());
+    const api = fakeApi(w);
+    await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true });
+    duringFinalStateRead(mutate)(w, api);
+    const r = await at(api, T0 + TH, { closeArmed: true });
+    assert.equal(r.action.kind, "close");
+    assert.equal(r.action.why, why);
+    assert.deepEqual(api.calls.run, []);
+  });
+}
+
+test("positive control: unrelated Core churn during the last state read still closes", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true });
+  duringFinalStateRead((x) => { x.core[2].turn = 42; })(w, api);
+  const r = await at(api, T0 + TH, { closeArmed: true });
+  assert.equal(r.action.ok, true);
+  assert.deepEqual(closes(api), [["tab.close", { id: "tA" }]]);
+});
+
+// ---------- the monitor proof (active installs) ----------
+
+const MON = `/synthetic-home/${MONITOR_PROOF_FILE}`;
+
+test("monitor proof: counts passes, reports armed, and records the close that happened", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  const memory = {};
+  let r;
+  for (let now = T0; now <= T0 + TH; now += MAX_GAP_MS) {
+    r = await pass(api, { owner: OWNER, path: PATH, proofPath: MON, clock: () => now,
+      thresholdMs: TH, closeArmed: true, armSig: "arm-1", memory });
+  }
+  assert.equal(r.action.ok, true);
+  const text = api.files.get(MON);
+  const p = parseProof(text);
+  assert.equal(p.mode, "active");
+  assert.equal(p.armed, true);
+  assert.equal(p.armedPasses, p.passes);
+  assert.equal(p.firstPass, T0);
+  assert.equal(p.lastPass, T0 + TH);
+  assert.equal(p.actionAttempts, 1);
+  assert.equal(p.closeAttempts, 1);
+  assert.equal(p.closesCompleted, 1);
+  assert.equal(p.actionsCompleted, 1);
+  assert.equal(p.actionsRefused, 0);
+  assert.equal(p.gapsOverLimit, 0);
+  for (const s of ["tA", "tB", "t1", "shell", "demo", "SECRET", "herdr", "/synthetic", PROMPT]) {
+    assert.ok(!text.includes(s), `proof leaks ${s}`);
+  }
+  for (const [k, v] of Object.entries(p)) if (typeof v === "number") assert.ok(Number.isSafeInteger(v) && v >= 0, k);
+});
+
+test("monitor proof: an attempt that could not be verified counts as attempted, not completed", async () => {
+  const w = designate(world());
+  w.applyClose = false; // the tab is still there afterwards
+  const api = fakeApi(w);
+  const memory = {};
+  for (let now = T0; now <= T0 + TH; now += MAX_GAP_MS) {
+    await pass(api, { owner: OWNER, path: PATH, proofPath: MON, clock: () => now,
+      thresholdMs: TH, closeArmed: true, armSig: "arm-1", memory });
+  }
+  const p = parseProof(api.files.get(MON));
+  assert.equal(p.closeAttempts, 1);
+  assert.equal(p.closesCompleted, 0);
+  assert.equal(p.actionsCompleted, 0);
+});
+
+test("monitor proof: a refused action is counted separately, and failures are visible", async () => {
+  const w = designate(world());
+  const api = fakeApi(w);
+  const opts = (now) => ({ owner: OWNER, path: PATH, proofPath: MON, clock: () => now, thresholdMs: TH });
+  await pass(api, { ...opts(T0), request: { tabId: "tA" } }); // under threshold: refused
+  const real = api.spaces;
+  api.spaces = () => { throw new Error("x"); };
+  await pass(api, opts(T0 + SCAN_MS));
+  api.spaces = real;
+  const p = parseProof(api.files.get(MON));
+  assert.equal(p.actionsRefused, 1);
+  assert.equal(p.actionAttempts, 0);
+  assert.equal(p.failedPasses, 1);
+  assert.equal(p.armed, false);
+  assert.equal(p.armedPasses, 0);
+  assert.equal(p.passes, 2);
+});
+
+test("a canary never reports itself armed, whatever it is asked to do", async () => {
+  const api = fakeApi(designate(world()));
+  for (let now = T0; now <= T0 + 2 * TH; now += MAX_GAP_MS) {
+    await canary(api, now, { closeArmed: true, autoSettle: true, armSig: "arm-1" });
+  }
+  const p = parseProof(api.files.get(PROOF));
+  assert.equal(p.mode, "report-only-canary");
+  assert.equal(p.armed, false);
+  assert.equal(p.armedPasses, 0);
+  assert.equal(p.actionAttempts, 0);
+  assert.equal(p.closeAttempts, 0);
 });
