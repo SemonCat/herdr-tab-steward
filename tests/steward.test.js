@@ -1,44 +1,44 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
-  MIN_IDLE_MS, MAX_GAP_MS, SCAN_MS, HOUR, idleThreshold, parseState, serializeState,
-  freshState, observe, promptLooksClean,
+  MIN_IDLE_MS, MAX_GAP_MS, MAX_PASS_MS, SCAN_MS, HOUR, idleThreshold, parseState, serializeState,
+  freshState, observe,
 } from "../mods/tab-steward/policy.js";
-import { scan, act, STATE_FILE } from "../mods/tab-steward/adapter.js";
-import { T0, world, fakeApi } from "./fake-herdr.js";
+import { pass, STATE_FILE } from "../mods/tab-steward/adapter.js";
+import { T0, world, fakeApi, rich } from "./fake-herdr.js";
 
 const PATH = `/synthetic-home/${STATE_FILE}`;
 const OWNER = "copy-test";
 
 async function scanAt(api, now, extra = {}) {
-  return scan(api, { owner: OWNER, path: PATH, now, ...extra });
+  return pass(api, { owner: OWNER, path: PATH, clock: () => now, ...extra });
 }
 // Scan every `step` ms from `from` through `to` inclusive; returns the last result.
-async function scanRange(api, from, to, step = SCAN_MS, each) {
+async function scanRange(api, from, to, step = SCAN_MS) {
   let r;
-  for (let now = from; now <= to; now += step) {
-    if (each) each(now);
-    r = await scanAt(api, now);
-  }
+  for (let now = from; now <= to; now += step) r = await scanAt(api, now);
   return r;
 }
 const row = (r, id) => r.rows.find((x) => x.id === id);
+async function aged(mutateWorld) {
+  const w = world();
+  if (mutateWorld) mutateWorld(w);
+  const api = fakeApi(w);
+  await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
+  return { w, api, now: T0 + MIN_IDLE_MS + SCAN_MS };
+}
 
 // ---------- threshold ----------
 
 test("72h minimum cannot be lowered, only raised", () => {
   assert.equal(MIN_IDLE_MS, 72 * HOUR);
-  assert.equal(idleThreshold(1 * HOUR), MIN_IDLE_MS);
-  assert.equal(idleThreshold(0), MIN_IDLE_MS);
-  assert.equal(idleThreshold(-5), MIN_IDLE_MS);
-  assert.equal(idleThreshold("nonsense"), MIN_IDLE_MS);
+  for (const v of [1 * HOUR, 0, -5, "nonsense"]) assert.equal(idleThreshold(v), MIN_IDLE_MS);
   assert.equal(idleThreshold(96 * HOUR), 96 * HOUR);
 });
 
 test("fake clock: 72h minus 1ms is not a candidate, exactly 72h is", async () => {
-  const w = world();
-  const api = fakeApi(w);
-  // Scan at the maximum tolerated gap to keep the run short, then land on the edges.
+  const api = fakeApi(world());
   let last = await scanRange(api, T0, T0 + MIN_IDLE_MS - MAX_GAP_MS, MAX_GAP_MS);
   assert.equal(row(last, "tA").candidate, false);
   last = await scanAt(api, T0 + MIN_IDLE_MS - 1);
@@ -46,14 +46,10 @@ test("fake clock: 72h minus 1ms is not a candidate, exactly 72h is", async () =>
   assert.equal(row(last, "tA").candidate, false);
   last = await scanAt(api, T0 + MIN_IDLE_MS);
   assert.equal(row(last, "tA").idleMs, MIN_IDLE_MS);
-  assert.equal(row(last, "tA").candidate, true);
-  assert.deepEqual(row(last, "tA").closeBlockers, []);
-  // The agent tab is a review-only candidate.
-  assert.equal(row(last, "tB").candidate, true);
-  assert.ok(row(last, "tB").closeBlockers.includes("agent"));
-  // The focused/shown tab never ages.
-  assert.equal(row(last, "tX").candidate, false);
-  assert.equal(row(last, "tX").idleMs, 0);
+  assert.equal(row(last, "tA").actionable, true);
+  assert.equal(row(last, "tB").kind, "agent");
+  assert.equal(row(last, "tB").actionable, true, "idle agents are settle candidates too");
+  assert.equal(row(last, "tX").idleMs, 0, "the shown/focused tab never ages");
 });
 
 test("real 60s cadence over 72h reaches the threshold exactly at 4320 scans", async () => {
@@ -63,24 +59,113 @@ test("real 60s cadence over 72h reaches the threshold exactly at 4320 scans", as
   assert.equal(row(r, "tA").candidate, true);
 });
 
-// ---------- no credit for old timestamps ----------
+// ---------- real hc shape: bare ls, rich get ----------
+
+test("binds bare `hc ls` to exact `hc get <address> --json` details", async () => {
+  const { api } = await aged();
+  const gets = api.calls.hc.filter((a) => a[0] === "get");
+  assert.ok(gets.every((a) => a.length === 3 && a[2] === "--json"));
+  assert.deepEqual([...new Set(gets.map((a) => a[1]))].sort(), ["t1", "t2", "t9"]);
+  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
+  assert.equal(row(r, "tA").actionable, true);
+  assert.deepEqual(row(r, "tA").reviewOnly, []);
+});
+
+test("one terminal's details missing makes every local tab review-only (descendants/pins unknown)", async () => {
+  const { w, api, now } = await aged();
+  w.getFails.add("t9");
+  const r = await scanAt(api, now);
+  assert.ok(row(r, "tA").reviewOnly.includes("inventory-incomplete"));
+  assert.equal(row(r, "tA").actionable, false);
+});
+
+test("a tab's own terminal without details: pin unknown, review-only, never settled", async () => {
+  const w = world();
+  w.getFails.add("t1");
+  const api = fakeApi(w);
+  await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
+  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS, { request: { tabId: "tA" } });
+  assert.ok(row(r, "tA").reviewOnly.includes("details-unavailable"));
+  assert.equal(r.action.ok, false);
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("get detail without parent/labels/foreground counts as missing", async () => {
+  const w = world();
+  const { parent, ...noParent } = w.core[0];
+  w.core[0] = noParent;
+  const api = fakeApi(w);
+  const r = await scanAt(api, T0);
+  assert.ok(row(r, "tA").reviewOnly.includes("details-unavailable"));
+});
+
+test("inconsistent details reset the clock: wrong address, tab label disagreement", async () => {
+  for (const mutate of [
+    (w) => { w.core[0] = { ...w.core[0], address: "t77" }; },
+    (w) => { w.core[0].labels["herdr.tab"] = "tB"; },
+  ]) {
+    const w = world();
+    const api = fakeApi(w);
+    await scanRange(api, T0, T0 + 5 * SCAN_MS);
+    mutate(w);
+    const r = await scanAt(api, T0 + 6 * SCAN_MS);
+    assert.equal(row(r, "tA").reset, "details-inconsistent");
+  }
+});
+
+test("pin present only in `hc get` labels (ls is bare) protects, even empty", async () => {
+  const { api, now } = await aged((w) => { w.core[0].labels["herdr.pinned"] = ""; });
+  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  assert.ok(row(r, "tA").protections.includes("pinned"));
+  assert.equal(r.action.why, "pinned");
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("descendant known only from `hc get` parent protects the tab", async () => {
+  const { api } = await aged((w) => {
+    w.core.push(rich("t7", 107, "node", {}, { parent: "t2" }));
+    w.terminals.push({ address: "t7", labels: {}, state: "live" });
+  });
+  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
+  assert.ok(row(r, "tB").protections.includes("has-descendants"));
+  assert.equal(row(r, "tB").candidate, false);
+});
+
+test("unknown parent protects", async () => {
+  const { api } = await aged((w) => {
+    w.core.push(rich("t8", 108, "bash", { "herdr.tab": "tA" }, { parent: "t66" }));
+    w.terminals.push({ address: "t8", labels: { "herdr.tab": "tA" }, state: "live" });
+  });
+  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
+  assert.ok(row(r, "tA").protections.includes("parent-unknown"));
+});
+
+test("App agents().pinned protects as a second source; unpinning restarts the clock", async () => {
+  const { w, api, now } = await aged((w) => { w.agents[0].pinned = true; });
+  let r = await scanAt(api, now);
+  assert.ok(row(r, "tB").protections.includes("pinned"));
+  w.agents[0].pinned = false;
+  r = await scanAt(api, now + SCAN_MS);
+  assert.equal(row(r, "tB").reset, "changed");
+});
+
+// ---------- no credit for old timestamps, gaps, clock ----------
 
 test("old status timestamps are not credited toward 72h", async () => {
   const w = world();
-  w.spaces[0].tabs[0].changed_at = T0 - 30 * 24 * HOUR;
-  w.agents[0].since = T0 - 30 * 24 * HOUR;
-  w.core[1].status_ms = T0 - 30 * 24 * HOUR;
-  w.core[0].created_ms = T0 - 30 * 24 * HOUR;
-  const api = fakeApi(w);
-  const r = await scanAt(api, T0);
+  const old = T0 - 30 * 24 * HOUR;
+  w.spaces[0].tabs[0].changed_at = old;
+  w.agents[0].since = old;
+  w.core[1].status_ms = old;
+  w.core[0].created_ms = old;
+  const r = await scanAt(fakeApi(w), T0);
   assert.equal(row(r, "tA").idleMs, 0);
   assert.equal(row(r, "tB").idleMs, 0);
   assert.equal(row(r, "tA").reset, "first-seen");
 });
 
 test("a pre-existing state with an old first-seen and no recent scan is reset", async () => {
-  const w = world();
-  const api = fakeApi(w);
+  const api = fakeApi(world());
   const s = freshState(T0, "salt");
   s.lastScan = T0 - 10 * HOUR;
   s.tabs.tA = { first: T0 - 100 * HOUR, last: T0 - 10 * HOUR, sig: "x" };
@@ -89,8 +174,6 @@ test("a pre-existing state with an old first-seen and no recent scan is reset", 
   assert.equal(r.globalReset, "observation-gap");
   assert.equal(row(r, "tA").idleMs, 0);
 });
-
-// ---------- gaps, missed scans, clock ----------
 
 test("a gap longer than ~2.5 scans resets every tab; a gap at the limit does not", async () => {
   const api = fakeApi(world());
@@ -102,32 +185,27 @@ test("a gap longer than ~2.5 scans resets every tab; a gap at the limit does not
   assert.equal(row(r, "tA").idleMs, 0);
 });
 
-test("missing snapshots (Herdr data unavailable) are not saved and become a gap", async () => {
-  const w = world();
-  const api = fakeApi(w);
+test("missing snapshots are not saved and become a gap", async () => {
+  const api = fakeApi(world());
   await scanRange(api, T0, T0 + 5 * SCAN_MS);
   const saved = api.files.get(PATH);
-  const realSpaces = api.spaces;
+  const real = api.spaces;
   api.spaces = () => { throw new Error("unavailable"); };
-  for (let i = 6; i <= 9; i++) {
-    const r = await scanAt(api, T0 + i * SCAN_MS);
-    assert.equal(r.error, "spaces-unavailable");
-  }
+  for (let i = 6; i <= 9; i++) assert.equal((await scanAt(api, T0 + i * SCAN_MS)).error, "spaces-unavailable");
   assert.equal(api.files.get(PATH), saved);
-  api.spaces = realSpaces;
+  api.spaces = real;
   const r = await scanAt(api, T0 + 10 * SCAN_MS);
   assert.equal(r.globalReset, "observation-gap");
-  assert.equal(row(r, "tA").idleMs, 0);
 });
 
-test("core unavailable resets local tabs (process observation missing)", async () => {
+test("core down: screens unread, clocks restart", async () => {
   const w = world();
   const api = fakeApi(w);
   await scanRange(api, T0, T0 + 5 * SCAN_MS);
   w.hcFails = true;
   const r = await scanAt(api, T0 + 6 * SCAN_MS);
+  assert.equal(row(r, "tA").reset, "screen-unread");
   assert.equal(row(r, "tA").idleMs, 0);
-  assert.equal(row(r, "tA").reset, "process-unavailable");
 });
 
 test("clock going backwards resets every tab", async () => {
@@ -135,7 +213,22 @@ test("clock going backwards resets every tab", async () => {
   await scanRange(api, T0, T0 + 20 * SCAN_MS);
   const r = await scanAt(api, T0 + 5 * SCAN_MS);
   assert.equal(r.globalReset, "clock-backwards");
-  assert.equal(row(r, "tA").idleMs, 0);
+});
+
+test("a multi-second pass is credited to its start; a too-slow pass is discarded", async () => {
+  const w = world();
+  const api = fakeApi(w);
+  await scanAt(api, T0);
+  let now = T0 + SCAN_MS;
+  w.onHc = () => { now += 2000; };
+  let r = await pass(api, { owner: OWNER, path: PATH, clock: () => now });
+  assert.equal(row(r, "tA").idleMs, SCAN_MS);
+  const before = api.files.get(PATH);
+  now = T0 + 2 * SCAN_MS;
+  w.onHc = () => { now += MAX_PASS_MS; };
+  r = await pass(api, { owner: OWNER, path: PATH, clock: () => now });
+  assert.equal(r.error, "pass-too-slow");
+  assert.equal(api.files.get(PATH), before);
 });
 
 test("malformed or unreadable state starts over", async () => {
@@ -144,13 +237,11 @@ test("malformed or unreadable state starts over", async () => {
   assert.equal(parseState(null).problem, "missing");
   const p = parseState(JSON.stringify({ version: 1, salt: "a", lastScan: 5, tabs: { a: { first: 9, last: 2, sig: "x" }, b: { first: 1, last: 2, sig: "y" } } }));
   assert.deepEqual(Object.keys(p.state.tabs), ["b"]);
-
   const api = fakeApi(world());
   api.files.set(PATH, "{garbage");
   const r = await scanAt(api, T0);
   assert.equal(r.problem, "malformed");
   assert.equal(row(r, "tA").idleMs, 0);
-  assert.equal(r.saved, true);
 });
 
 // ---------- activity ----------
@@ -162,19 +253,28 @@ for (const st of ["working", "blocked", "done"]) {
     await scanRange(api, T0, T0 + 30 * SCAN_MS);
     w.agents[0].status = st;
     const r = await scanAt(api, T0 + 31 * SCAN_MS);
-    assert.equal(row(r, "tB").idleMs, 0);
     assert.equal(row(r, "tB").reset, `agent-${st}`);
     assert.equal(row(r, "tA").idleMs, 31 * SCAN_MS);
   });
 }
 
-test("agent output turn (seq) change resets, even when status is idle again", async () => {
-  const w = world();
-  const api = fakeApi(w);
-  await scanRange(api, T0, T0 + 30 * SCAN_MS);
-  w.agents[0].seq = 5;
-  const r = await scanAt(api, T0 + 31 * SCAN_MS);
-  assert.equal(row(r, "tB").reset, "changed");
+test("observable input/output resets: agent seq, agent screen, shell screen, process, topology", async () => {
+  const cases = [
+    ["tB", (w) => { w.agents[0].seq = 5; }],
+    ["tB", (w) => { w.screens.t2 = "agent text\nnew output"; }],
+    ["tA", (w) => { w.screens.t1 += "typed draft"; }],
+    ["tA", (w) => { w.core[0].foreground = { pid: 555, name: "vim", argv: ["vim"], cwd: "/synthetic" }; }],
+    ["tA", (w) => { w.core[0].turn = 9; }],
+    ["tA", (w) => { w.spaces[0].tabs[0].panes = 2; w.panes.push({ pane: "pZ", tab: "tA", terminal: null }); }],
+  ];
+  for (const [tab, mutate] of cases) {
+    const w = world();
+    const api = fakeApi(w);
+    await scanRange(api, T0, T0 + 10 * SCAN_MS);
+    mutate(w);
+    const r = await scanAt(api, T0 + 11 * SCAN_MS);
+    assert.equal(row(r, tab).idleMs, 0, `case ${mutate}`);
+  }
 });
 
 test("focus or showing a tab resets it", async () => {
@@ -190,27 +290,6 @@ test("focus or showing a tab resets it", async () => {
   assert.equal(row(r, "tB").reset, "shown");
 });
 
-test("screen, process and topology changes reset", async () => {
-  const w = world();
-  const api = fakeApi(w);
-  await scanRange(api, T0, T0 + 10 * SCAN_MS);
-  w.screens.t1 = "SECRET-OUTPUT line\nnew output\nuser@box:~$ ";
-  let r = await scanAt(api, T0 + 11 * SCAN_MS);
-  assert.equal(row(r, "tA").reset, "changed");
-  await scanAt(api, T0 + 12 * SCAN_MS);
-  w.core[0].foreground = { pid: 555, name: "vim", argv: ["vim"], cwd: "/synthetic" };
-  r = await scanAt(api, T0 + 13 * SCAN_MS);
-  assert.equal(row(r, "tA").reset, "changed");
-  w.core[0].foreground = { pid: 101, name: "bash", argv: ["bash"], cwd: "/synthetic" };
-  await scanAt(api, T0 + 14 * SCAN_MS);
-  w.spaces[0].tabs[0].panes = 2;
-  w.panes.push({ pane: "pA2", tab: "tA", terminal: "t5", status: null, app: null, focused: false });
-  w.terminals.push({ address: "t5", labels: { "herdr.tab": "tA" }, state: "live" });
-  w.core.push({ address: "t5", pid: 105, created_ms: 15, state: "live", foreground: { pid: 105, name: "bash" } });
-  r = await scanAt(api, T0 + 15 * SCAN_MS);
-  assert.equal(row(r, "tA").reset, "changed");
-});
-
 test("incomplete data: machine layout not ready, pane count mismatch", async () => {
   const w = world();
   const api = fakeApi(w);
@@ -219,222 +298,205 @@ test("incomplete data: machine layout not ready, pane count mismatch", async () 
   let r = await scanAt(api, T0 + 11 * SCAN_MS);
   assert.equal(row(r, "tA").reset, "space-roster-incomplete");
   w.machines[0].layout = "ready";
-  w.spaces[0].tabs[0].panes = 2; // roster says 2, only 1 pane listed
+  w.spaces[0].tabs[0].panes = 2;
   r = await scanAt(api, T0 + 12 * SCAN_MS);
   assert.equal(row(r, "tA").reset, "pane-count-mismatch");
 });
 
-// ---------- protections ----------
+// ---------- last tab / last visible tab ----------
 
-test("Core herdr.pinned label protects by presence, even empty", async () => {
-  const w = world();
-  w.core[0].labels["herdr.pinned"] = "";
-  const api = fakeApi(w);
-  const r = await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
-  assert.ok(row(r, "tA").protections.includes("pinned"));
-  assert.equal(row(r, "tA").candidate, false);
-});
-
-test("App agents().pinned protects as a second source; unpinning restarts the clock", async () => {
-  const w = world();
-  w.agents[0].pinned = true;
-  const api = fakeApi(w);
-  let r = await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
-  assert.ok(row(r, "tB").protections.includes("pinned"));
-  assert.equal(row(r, "tB").candidate, false);
-  w.agents[0].pinned = false;
-  r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
-  assert.equal(row(r, "tB").reset, "changed");
-  assert.equal(row(r, "tB").candidate, false);
-});
-
-test("descendants and unknown parents protect the tab", async () => {
-  const w = world();
-  w.terminals.push({ address: "t7", parent: "t2", labels: {}, state: "live" });
-  w.core.push({ address: "t7", parent: "t2", pid: 107, created_ms: 17, state: "live", foreground: { pid: 107, name: "node" } });
-  w.terminals.push({ address: "t8", parent: "t66", labels: { "herdr.tab": "tA" }, state: "live" });
-  w.core.push({ address: "t8", parent: "t66", pid: 108, created_ms: 18, state: "live", foreground: { pid: 108, name: "bash" } });
-  const api = fakeApi(w);
-  const r = await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
-  assert.ok(row(r, "tB").protections.includes("has-descendants"));
-  assert.ok(row(r, "tA").protections.includes("has-descendants"));
-  assert.ok(row(r, "tA").protections.includes("parent-unknown"));
-  assert.equal(row(r, "tA").candidate, false);
-  assert.equal(row(r, "tB").candidate, false);
-});
-
-test("the last tab in a space is always protected; settled tabs count in the roster", async () => {
-  const w = world();
-  w.spaces.push({ id: "s2", name: "solo", machine: null, active: false, tabs: [
-    { id: "tS", name: "only", active: true, named: false, panes: 1, settled: false, status: "idle", changed_at: 1 },
-  ] });
-  w.spaces.push({ id: "s3", name: "pair", machine: null, active: false, tabs: [
-    { id: "tP", name: "p", active: true, named: false, panes: 1, settled: false, status: "idle", changed_at: 1 },
-    { id: "tQ", name: "q", active: false, named: false, panes: 1, settled: true, status: "idle", changed_at: 1 },
-  ] });
-  for (const [p, t, a, pid] of [["pS", "tS", "t3", 103], ["pP", "tP", "t4", 104], ["pQ", "tQ", "t6", 106]]) {
-    w.panes.push({ pane: p, tab: t, terminal: a, status: null, app: null, focused: false });
-    w.terminals.push({ address: a, labels: { "herdr.tab": t }, state: "live" });
-    w.core.push({ address: a, pid, created_ms: pid, state: "live", foreground: { pid, name: "bash" } });
+function addSpace(w, id, tabs) {
+  w.spaces.push({ id, name: id, machine: null, active: false, tabs: tabs.map(([tid, settled], i) => (
+    { id: tid, name: tid, active: i === 0, named: false, panes: 1, settled, status: "idle", changed_at: 1 })) });
+  tabs.forEach(([tid], i) => {
+    const a = `t${id}${i}`, pid = 300 + w.core.length;
+    w.panes.push({ pane: `p${tid}`, tab: tid, terminal: a, status: null });
+    w.terminals.push({ address: a, labels: { "herdr.tab": tid }, state: "live" });
+    w.core.push(rich(a, pid, "bash", { "herdr.tab": tid }));
     w.screens[a] = "$ ";
-    w.children[pid] = false;
-  }
-  const api = fakeApi(w);
-  const r = await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
+  });
+}
+
+test("last tab and last visible tab are protected; settled tabs count in the roster", async () => {
+  const { api } = await aged((w) => {
+    addSpace(w, "s2", [["tS", false]]);
+    addSpace(w, "s3", [["tP", false], ["tQ", true], ["tR", true]]);
+    addSpace(w, "s4", [["tU", false], ["tV", false], ["tW", true]]);
+  });
+  const r = await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS);
   assert.ok(row(r, "tS").protections.includes("last-tab"));
-  assert.equal(row(r, "tS").candidate, false);
-  // tP (active in an inactive space) and the settled tQ both count; neither is "last".
-  assert.equal(row(r, "tQ").candidate, true);
-  assert.equal(row(r, "tQ").settled, true);
+  assert.ok(row(r, "tP").protections.includes("last-visible-tab"));
+  assert.equal(row(r, "tQ").candidate, true, "a settled tab beside a visible one may be listed");
+  assert.equal(row(r, "tU").actionable, true);
+  assert.equal(row(r, "tV").actionable, true);
 });
 
-// ---------- report-only adapter is read-only ----------
+// ---------- read-only by default ----------
 
-test("scanning never runs commands, sends input or kills; it only writes its own state file", async () => {
-  const w = world();
-  const api = fakeApi(w);
-  await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
+test("report-only passes never run commands; hc only ls/get/read; only the state file is written", async () => {
+  const { api } = await aged();
   assert.deepEqual(api.calls.run, []);
-  assert.ok(api.calls.hc.every((a) => (a[0] === "ls" && a[1] === "--json") || a[0] === "read"), "hc: only ls/read");
-  assert.ok(api.calls.exec.every((a) => a[0] === "pgrep" && a[1] === "-P"), "exec: only pgrep -P");
+  assert.ok(api.calls.hc.every((a) => ["ls", "get", "read"].includes(a[0])));
   assert.ok(api.calls.writes.every((p) => p === PATH));
 });
 
-test("write:false (check-style) writes nothing", async () => {
+test("write:false writes nothing", async () => {
   const api = fakeApi(world());
-  await scan(api, { owner: OWNER, path: PATH, now: T0, write: false });
+  await scanAt(api, T0, { write: false });
   assert.deepEqual(api.calls.writes, []);
-  assert.deepEqual(api.calls.run, []);
 });
 
-test("state never contains screen text, status messages, names or folders", async () => {
+test("state never contains screen text, status messages, names, folders or programs", async () => {
   const api = fakeApi(world());
   await scanRange(api, T0, T0 + 5 * SCAN_MS);
   const text = api.files.get(PATH);
-  for (const s of ["SECRET-OUTPUT", "SECRET-STATUS", "user@box", "shell-a", "agent-b", "demo", "/synthetic", "bash", "node"]) {
+  for (const s of ["SECRET", "user@box", "shell-a", "agent-b", "demo", "/synthetic", "bash", "node", "zsh"]) {
     assert.ok(!text.includes(s), `state leaks ${s}`);
   }
 });
 
-test("CAS: a concurrent writer makes this scan unsaved; a live foreign lease makes it passive", async () => {
-  const api = fakeApi(world());
-  await scanAt(api, T0);
-  const realRead = api.readTextFile;
-  api.readTextFile = async (p) => { const t = await realRead(p); api.files.set(p, t + " "); return t; };
-  let r = await scanAt(api, T0 + SCAN_MS);
-  assert.equal(r.saved, false);
-  api.readTextFile = realRead;
-  const s = parseState(api.files.get(PATH)).state;
-  s.lease = { owner: "copy-other", until: T0 + 10 * SCAN_MS };
-  api.files.set(PATH, serializeState(s));
-  r = await scanAt(api, T0 + 2 * SCAN_MS);
-  assert.equal(r.passive, true);
-  assert.deepEqual(api.calls.run, []);
+test("no destructive command exists in the mod", () => {
+  for (const f of ["adapter.js", "main.js", "policy.js"]) {
+    const src = readFileSync(new URL(`../mods/tab-steward/${f}`, import.meta.url), "utf8");
+    for (const bad of ["tab.close", "space.close", "terminal.kill", "pgrep", "\"kill\"", "\"send\"", "\"keys\"", "confirmed"]) {
+      assert.ok(!src.includes(bad), `${f} contains ${bad}`);
+    }
+  }
 });
 
-// ---------- explicit actions with fresh recheck ----------
+// ---------- settle: manual and automatic ----------
 
-async function agedApi(mutateWorld) {
-  const w = world();
-  if (mutateWorld) mutateWorld(w);
-  const api = fakeApi(w);
-  await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
-  return { w, api, now: T0 + MIN_IDLE_MS + 1000 };
-}
-const doAct = (api, now, tabId, action) => act(api, { owner: OWNER, path: PATH, now, tabId, action });
-
-test("close: an aged plain shell is closed by exact id, without confirmed", async () => {
-  const { api, now } = await agedApi();
-  const r = await doAct(api, now, "tA", "close");
-  assert.deepEqual(r, { ok: true, why: null });
-  assert.deepEqual(api.calls.run, [["tab.close", { id: "tA" }]]);
-  assert.ok(!("confirmed" in api.calls.run[0][1]));
-});
-
-test("close is refused for agents; settle is allowed and keeps the process", async () => {
-  const { api, now } = await agedApi();
-  assert.equal((await doAct(api, now, "tB", "close")).why, "agent");
-  const r = await doAct(api, now, "tB", "settle");
-  assert.equal(r.ok, true);
+test("manual settle: exact id, process preserved, one command", async () => {
+  const { api, now } = await aged();
+  const r = await scanAt(api, now, { request: { tabId: "tB" } });
+  assert.equal(r.action.ok, true);
   assert.deepEqual(api.calls.run, [["tab.settle", { id: "tB" }]]);
 });
 
+test("auto-settle: off by default, at most one per pass, longest idle first", async () => {
+  const { w, api, now } = await aged();
+  await scanAt(api, now);
+  assert.deepEqual(api.calls.run, []);
+  await scanAt(api, now + SCAN_MS, { autoSettle: true });
+  assert.equal(api.calls.run.length, 1);
+  assert.equal(api.calls.run[0][0], "tab.settle");
+  // The fake's run doesn't change the world; mark it settled like Herdr would.
+  w.spaces[0].tabs.find((t) => t.id === api.calls.run[0][1].id).settled = true;
+  await scanAt(api, now + 2 * SCAN_MS, { autoSettle: true });
+  assert.equal(api.calls.run.length, 2);
+  assert.notEqual(api.calls.run[1][1].id, api.calls.run[0][1].id);
+});
+
+test("auto-settle never touches review-only, protected or under-threshold tabs", async () => {
+  const w = world();
+  w.getFails.add("t9");
+  const api = fakeApi(w);
+  await scanRange(api, T0, T0 + MIN_IDLE_MS, MAX_GAP_MS);
+  await scanAt(api, T0 + MIN_IDLE_MS + SCAN_MS, { autoSettle: true });
+  const b = fakeApi(world());
+  await scanRange(b, T0, T0 + 10 * SCAN_MS);
+  await scanAt(b, T0 + 11 * SCAN_MS, { autoSettle: true });
+  assert.deepEqual(api.calls.run, []);
+  assert.deepEqual(b.calls.run, []);
+});
+
 const refusals = [
-  ["tab got focus since the last scan", (w) => { w.focused.tab = "tA"; }, "focused"],
-  ["a draft was typed", (w) => { w.screens.t1 += "rm -rf build"; }, "changed"],
-  ["a background child appeared", (w) => { w.children[101] = true; }, "changed"],
-  ["a foreground job started", (w) => { w.core[0].foreground = { pid: 900, name: "sleep" }; }, "changed"],
-  ["a pane was added", (w) => { w.spaces[0].tabs[0].panes = 2; w.panes.push({ pane: "pZ", tab: "tA", terminal: null }); }, "changed"],
-  ["the tab became pinned", (w) => { w.terminals[0].labels["herdr.pinned"] = ""; }, "pinned"],
-  ["the space is now down to one tab", (w) => { w.spaces[0].tabs = [w.spaces[0].tabs[0]]; }, "last-tab"],
-  ["the tab is gone", (w) => { w.spaces[0].tabs.shift(); }, "tab-gone"],
-  ["the machine layout is unavailable", (w) => { w.machines[0].layout = "unavailable"; }, "space-roster-incomplete"],
-  ["core is unreachable", (w) => { w.hcFails = true; }, "process-unavailable"],
+  ["under threshold", null, "tA", (api) => scanRange(api, T0, T0 + 10 * SCAN_MS), "under-threshold"],
+  ["the tab is gone", (w) => { w.spaces[0].tabs.shift(); }, "tA", null, "tab-gone"],
+  ["already settled", (w) => { w.spaces[0].tabs[0].settled = true; }, "tA", null, "already-settled"],
+  ["the tab is focused", (w) => { w.focused.tab = "tA"; }, "tA", null, "focused"],
+  ["remote", null, "box/tR", null, "remote"],
 ];
-for (const [name, mutate, why] of refusals) {
-  test(`close recheck refuses when ${name}`, async () => {
-    const { w, api, now } = await agedApi();
-    mutate(w);
-    const r = await doAct(api, now, "tA", "close");
-    assert.equal(r.ok, false);
-    assert.equal(r.why, why);
+for (const [name, mutate, id, setup, why] of refusals) {
+  test(`settle refused: ${name}`, async () => {
+    let api, w, now;
+    if (setup) { w = world(); api = fakeApi(w); await setup(api); now = T0 + 11 * SCAN_MS; }
+    else ({ w, api, now } = await aged((w) => { if (id.startsWith("box/")) addRemote(w); }));
+    if (mutate) mutate(w);
+    const r = await scanAt(api, now, { request: { tabId: id } });
+    assert.equal(r.action.ok, false);
+    assert.equal(r.action.why, why);
     assert.deepEqual(api.calls.run, []);
   });
 }
 
-test("close recheck refuses on stale observation, unknown action, bad id, and non-clean prompt", async () => {
-  const { api, now } = await agedApi();
-  assert.equal((await doAct(api, now + 10 * MAX_GAP_MS, "tA", "close")).why, "observation-stale");
-  assert.equal((await doAct(api, now, "tA", "kill")).why, "unknown-action");
-  assert.equal((await doAct(api, now, "", "close")).why, "bad-id");
-  const b = await agedApi((w) => { w.screens.t1 = "output\nhalf-typed command"; });
-  assert.equal((await doAct(b.api, b.now, "tA", "close")).why, "prompt-not-clean");
-  assert.deepEqual(api.calls.run, []);
-  assert.deepEqual(b.api.calls.run, []);
-});
+function addRemote(w) {
+  w.machines.push({ name: "box", layout: "ready" });
+  w.remoteGet = true;
+  w.spaces.push({ id: "box/s1", name: "r", machine: "box", active: false, tabs: [
+    { id: "box/tR", name: "r1", active: true, named: false, panes: 1, settled: false, status: "idle", changed_at: 1 },
+    { id: "box/tR2", name: "r2", active: false, named: false, panes: 1, settled: false, status: "idle", changed_at: 1 },
+  ] });
+  w.panes.push({ pane: "box/p1", tab: "box/tR", terminal: "box/t1" }, { pane: "box/p2", tab: "box/tR2", terminal: "box/t2" });
+  w.terminals.push({ address: "box/t1", labels: { "herdr.tab": "tR" }, state: "live" }, { address: "box/t2", labels: { "herdr.tab": "tR2" }, state: "live" });
+  w.core.push(rich("box/t1", 501, "bash", { "herdr.tab": "tR" }), rich("box/t2", 502, "bash", { "herdr.tab": "tR2" }));
+  w.screens["box/t1"] = "$ ";
+  w.screens["box/t2"] = "$ ";
+}
 
-test("actions are refused under threshold and when another copy holds the lease", async () => {
-  const w = world();
-  const api = fakeApi(w);
-  await scanRange(api, T0, T0 + 10 * SCAN_MS);
-  assert.equal((await doAct(api, T0 + 10 * SCAN_MS + 1, "tA", "settle")).why, "under-threshold");
-  const s = parseState(api.files.get(PATH)).state;
-  s.lease = { owner: "copy-other", until: T0 + 100 * SCAN_MS };
-  api.files.set(PATH, serializeState(s));
-  assert.equal((await doAct(api, T0 + 11 * SCAN_MS, "tA", "settle")).why, "another-observer");
-  assert.deepEqual(api.calls.run, []);
-});
-
-test("remote tabs are review-only", async () => {
-  const { api, now } = await agedApi((w) => {
-    w.machines.push({ name: "box", layout: "ready" });
-    w.spaces.push({ id: "box/s1", name: "r", machine: "box", active: false, tabs: [
-      { id: "box/tR", name: "r1", active: true, named: false, panes: 1, settled: false, status: "idle", changed_at: 1 },
-      { id: "box/tR2", name: "r2", active: false, named: false, panes: 1, settled: false, status: "idle", changed_at: 1 },
-    ] });
-    w.panes.push({ pane: "box/p1", tab: "box/tR", terminal: "box/t1", status: null });
-    w.panes.push({ pane: "box/p2", tab: "box/tR2", terminal: "box/t2", status: null });
-    w.terminals.push({ address: "box/t1", labels: { "herdr.tab": "tR" }, state: "live" });
-    w.terminals.push({ address: "box/t2", labels: { "herdr.tab": "tR2" }, state: "live" });
-  });
-  const r = await scanAt(api, now);
+test("remote tabs: listed review-only; unsupported remote details too", async () => {
+  const { w, api, now } = await aged(addRemote);
+  let r = await scanAt(api, now);
   assert.equal(row(r, "box/tR").candidate, true);
-  assert.ok(row(r, "box/tR").closeBlockers.includes("remote"));
-  assert.equal((await doAct(api, now, "box/tR", "close")).why, "remote");
+  assert.equal(row(r, "box/tR").actionable, false);
+  w.remoteGet = false;
+  r = await scanAt(api, now + SCAN_MS);
+  assert.ok(row(r, "box/tR2").reviewOnly.includes("inventory-incomplete"));
+  assert.equal(row(r, "tA").actionable, true, "remote gaps don't block local tabs");
 });
 
-test("promptLooksClean is conservative", () => {
-  assert.equal(promptLooksClean("a\nuser@host:~$ "), true);
-  assert.equal(promptLooksClean("❯"), true);
-  assert.equal(promptLooksClean("user@host:~$ git sta"), false);
-  assert.equal(promptLooksClean(""), false);
-  assert.equal(promptLooksClean(null), false);
-  assert.equal(promptLooksClean("x".repeat(300) + "$"), false);
+for (const [name, mutate] of [
+  ["focus moves to the tab", (w) => { w.focused = { ...w.focused, tab: "tA" }; }],
+  ["the tab gets pinned", (w) => { w.terminals[0].labels["herdr.pinned"] = ""; }],
+  ["another agent gets pinned", (w) => { w.agents[0].pinned = true; }],
+  ["a tab is added to the roster", (w) => { w.spaces[0].tabs.push({ id: "tN", name: "n", active: false, panes: 1, settled: false, status: "idle" }); }],
+  ["a terminal moves into the tab", (w) => { w.panes.find((p) => p.terminal === "t2").tab = "tA"; }],
+  ["the other tab is settled (last visible)", (w) => { w.spaces[0].tabs[1].settled = true; w.spaces[0].tabs[2].settled = true; }],
+]) {
+  test(`settle refused when, during the pass's awaited queries, ${name}`, async () => {
+    const { w, api, now } = await aged();
+    w.onHc = (args) => { if (args[0] === "read" && args[1] === "t9") { mutate(w); w.onHc = null; } };
+    const r = await scanAt(api, now, { request: { tabId: "tA" } });
+    assert.equal(r.action.ok, false);
+    assert.equal(r.action.why, "moved");
+    assert.deepEqual(api.calls.run, []);
+  });
+}
+
+test("settle refused when compare-and-swap is lost", async () => {
+  const { api, now } = await aged();
+  const realRead = api.readTextFile;
+  api.readTextFile = async (p) => { const t = await realRead(p); api.files.set(p, t + " "); return t; };
+  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  assert.equal(r.saved, false);
+  assert.equal(r.action.why, "state-not-saved");
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("settle refused when the observation is stale by the time of the command", async () => {
+  const { api, now } = await aged();
+  const seq = [now, now + 1000];
+  let i = 0;
+  const clock = () => (i < seq.length ? seq[i++] : now + MAX_PASS_MS + 1);
+  const r = await pass(api, { owner: OWNER, path: PATH, clock, request: { tabId: "tA" } });
+  assert.equal(r.action.why, "observation-stale");
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("a live foreign lease makes the pass passive and refuses actions", async () => {
+  const { api, now } = await aged();
+  const s = parseState(api.files.get(PATH)).state;
+  s.lease = { owner: "copy-other", until: now + 10 * SCAN_MS };
+  api.files.set(PATH, serializeState(s));
+  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  assert.equal(r.passive, true);
+  assert.equal(r.action.why, "another-observer");
+  assert.deepEqual(api.calls.run, []);
 });
 
 test("observe is pure: prior state is not mutated", () => {
   const prev = freshState(T0, "s");
   const before = JSON.stringify(prev);
-  observe(prev, { spaces: [], terminals: new Map(), agents: [], screens: new Map(), children: new Map(), focusedTab: null }, T0);
+  observe(prev, { spaces: [], terminals: new Map(), agents: [], screens: new Map(), inventoryGaps: new Set(), focusedTab: null }, T0);
   assert.equal(JSON.stringify(prev), before);
 });

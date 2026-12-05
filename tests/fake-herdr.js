@@ -1,7 +1,16 @@
 // A synthetic Herdr + herdr-core for tests. All names, ids and screens are made up.
 // Every call is recorded so tests can prove which paths mutate and which don't.
+//
+// Shape matches hc 0.1.23: `hc ls --json` rows are bare (address, agent, cwd,
+// name, state, turn); `hc get <address> --json` carries pid, foreground,
+// labels, parent, created_ms, reported, status, status_ms, turn.
 
 export const T0 = Date.UTC(2030, 0, 1);
+
+const rich = (address, pid, fg, labels, extra = {}) => ({
+  address, argv: [fg], created_ms: pid, foreground: { pid, name: fg, argv: [fg], cwd: "/synthetic" },
+  labels, parent: null, pid, reported: false, state: "live", status: null, status_ms: null, turn: 0, ...extra,
+});
 
 export function world() {
   return {
@@ -21,30 +30,32 @@ export function world() {
       { pane: "pX", tab: "tX", terminal: "t9", status: null, app: null, focused: true },
     ],
     agents: [{ address: "t2", tab: "tB", pinned: false, focused: false, status: "idle", seq: 4, since: 5 }],
-    // App rows: hc ls omits labels/parent/status when absent; the App mirrors that loosely.
     terminals: [
       { address: "t1", labels: { "herdr.space": "s1", "herdr.tab": "tA" }, state: "live" },
       { address: "t2", labels: { "herdr.space": "s1", "herdr.tab": "tB" }, state: "live", status: { state: "idle", msg: "SECRET-STATUS" }, report: true },
       { address: "t9", labels: { "herdr.space": "s1", "herdr.tab": "tX" }, state: "live" },
     ],
     core: [
-      { address: "t1", pid: 101, created_ms: 11, state: "live", reported: false, foreground: { pid: 101, name: "bash", argv: ["bash"], cwd: "/synthetic" }, labels: { "herdr.tab": "tA" } },
-      { address: "t2", pid: 102, created_ms: 12, state: "live", reported: true, status: { state: "idle", msg: "SECRET-STATUS" }, status_ms: 7, turn: 3, foreground: { pid: 202, name: "node", argv: ["node"], cwd: "/synthetic" }, labels: { "herdr.tab": "tB" } },
-      { address: "t9", pid: 109, created_ms: 19, state: "live", reported: false, foreground: { pid: 109, name: "zsh", argv: ["zsh"], cwd: "/synthetic" }, labels: { "herdr.tab": "tX" } },
+      rich("t1", 101, "bash", { "herdr.space": "s1", "herdr.tab": "tA" }),
+      rich("t2", 102, "node", { "herdr.space": "s1", "herdr.tab": "tB" },
+        { reported: true, status: { state: "idle", msg: "SECRET-STATUS" }, status_ms: 7, turn: 3 }),
+      rich("t9", 109, "zsh", { "herdr.space": "s1", "herdr.tab": "tX" }),
     ],
     screens: { t1: "SECRET-OUTPUT line\nuser@box:~$ ", t2: "agent text", t9: "x$ " },
-    children: { 101: false, 102: true, 109: false },
+    getFails: new Set(),
+    remoteGet: false,
     hcFails: false,
+    onHc: null,
   };
 }
 
-export function fakeApi(w, { files = new Map(), clock } = {}) {
-  const calls = { run: [], hc: [], exec: [], writes: [] };
+export { rich };
+
+export function fakeApi(w, { files = new Map() } = {}) {
+  const calls = { run: [], hc: [], writes: [] };
   const clone = (v) => JSON.parse(JSON.stringify(v));
   const api = {
     calls, files,
-    now: () => clock?.() ?? T0,
-    random: () => 0.5,
     spaces: () => clone(w.spaces),
     panes: () => clone(w.panes),
     agents: () => clone(w.agents),
@@ -53,19 +64,25 @@ export function fakeApi(w, { files = new Map(), clock } = {}) {
     focused: () => clone(w.focused),
     hc: async (args) => {
       calls.hc.push(args.slice());
+      if (w.onHc) w.onHc(args);
       if (w.hcFails) return { code: 1, stdout: "", stderr: "down" };
-      if (args[0] === "ls") return { code: 0, stdout: JSON.stringify(w.core), stderr: "" };
+      if (args[0] === "ls") {
+        const bare = w.core.filter((c) => c.state === "live")
+          .map((c) => ({ address: c.address, agent: c.reported ? "agent" : null, cwd: "/synthetic", name: null, state: c.state, turn: c.turn }));
+        return { code: 0, stdout: JSON.stringify(bare), stderr: "" };
+      }
+      if (args[0] === "get") {
+        const a = args[1];
+        if (w.getFails.has(a)) return { code: 1, stdout: "", stderr: "no" };
+        if (a.includes("/") && !w.remoteGet) return { code: 1, stdout: "", stderr: "unsupported" };
+        const row = w.core.find((c) => c.address === a);
+        return row ? { code: 0, stdout: JSON.stringify(row), stderr: "" } : { code: 1, stdout: "", stderr: "unknown" };
+      }
       if (args[0] === "read") {
         const s = w.screens[args[1]];
         return s == null ? { code: 1, stdout: "", stderr: "gone" } : { code: 0, stdout: s, stderr: "" };
       }
       return { code: 2, stdout: "", stderr: "unexpected" };
-    },
-    exec: async (cmd, args) => {
-      calls.exec.push([cmd, ...args]);
-      if (cmd !== "pgrep") return { code: 127, stdout: "", stderr: "" };
-      const k = w.children[args[1]];
-      return k === true ? { code: 0, stdout: "1\n", stderr: "" } : k === false ? { code: 1, stdout: "", stderr: "" } : { code: 3, stdout: "", stderr: "" };
     },
     run: async (name, args) => { calls.run.push([name, clone(args)]); return { ok: true }; },
     readTextFile: async (path) => {

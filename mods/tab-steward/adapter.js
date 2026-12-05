@@ -1,24 +1,28 @@
 // Tab Steward adapter: reads Herdr and herdr-core through an injected `api`
 // object (the real `herdr` module in main.js, fakes in tests) and turns them
-// into the normalized snapshot policy.js works on. The only calls that change
-// anything are in act(), and only when the person clicks.
+// into the normalized snapshot policy.js works on. The only command it ever
+// runs is `tab.settle` on one exact tab id, from pass(), when asked.
 import {
-  SHELLS, MAX_GAP_MS, opaque, freshState, parseState, serializeState,
-  leaseHeldByOther, observe, closeBlockers, recheck, promptLooksClean,
+  MAX_GAP_MS, MAX_PASS_MS, opaque, freshState, parseState, serializeState,
+  leaseHeldByOther, observe, settleBlocker,
 } from "./policy.js";
 
 export const STATE_FILE = "mods/tab-steward/.state.json";
-const SCREEN_CAP = 24;
+const CONCURRENCY = 4;
+const SCREEN_CAP = 96;
+const SCREEN_LINES = "40";
 
 const str = (v) => (typeof v === "string" && v !== "" ? v : null);
 const num = (v) => (Number.isFinite(v) ? v : null);
 const word = (s) => (typeof s === "string" ? s : s && typeof s === "object" && typeof s.state === "string" ? s.state : null);
 const hasPin = (labels) => !!labels && typeof labels === "object" && Object.prototype.hasOwnProperty.call(labels, "herdr.pinned");
+const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 
 function machinePrefix(address) {
   const i = typeof address === "string" ? address.lastIndexOf("/") : -1;
   return i > 0 ? address.slice(0, i) : null;
 }
+const qualify = (prefix, id) => (id && prefix && !id.includes("/") ? `${prefix}/${id}` : id);
 
 function parseJson(text) {
   try { return JSON.parse(text); } catch { return undefined; }
@@ -28,49 +32,104 @@ async function safe(fn, fallback) {
   try { const v = await fn(); return v === undefined ? fallback : v; } catch { return fallback; }
 }
 
-// Local core rows from `hc ls --json`. null means "could not observe".
-async function coreRows(api) {
+async function pool(items, n, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => { while (next < items.length) { const k = next++; out[k] = await fn(items[k]); } };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  return out;
+}
+
+// The bare local inventory from `hc ls --json`. null means "could not observe".
+async function coreList(api) {
   const r = await safe(() => api.hc(["ls", "--json"]), null);
   if (!r || r.code !== 0) return null;
   const v = parseJson(r.stdout);
   const list = Array.isArray(v) ? v : Array.isArray(v?.terminals) ? v.terminals : null;
   if (!list) return null;
   const out = new Map();
-  for (const t of list) if (str(t?.address)) out.set(t.address, t);
+  for (const t of list) {
+    if (!str(t?.address)) return null; // a row we can't identify: the list is not trustworthy
+    out.set(t.address, t);
+  }
   return out;
 }
 
-export async function collect(api, { screensFor = null } = {}) {
-  const errors = [];
-  const spacesRaw = await safe(() => api.spaces(), null);
-  if (!Array.isArray(spacesRaw)) return { fatal: "spaces-unavailable" };
-  const panesRaw = await safe(() => api.panes(), null);
-  const agentsRaw = await safe(() => api.agents(), null);
-  const termsRaw = await safe(() => api.terminals(), null);
-  const machinesRaw = await safe(() => api.machines(), null);
-  const focused = await safe(() => api.focused(), null);
-  if (!Array.isArray(panesRaw)) return { fatal: "panes-unavailable" };
-  if (!Array.isArray(agentsRaw)) return { fatal: "agents-unavailable" };
-  if (!Array.isArray(termsRaw)) return { fatal: "terminals-unavailable" };
-  const core = await coreRows(api);
-  if (!core) errors.push("core-unavailable");
+// `hc get <exact address> --json`, validated. Returns {detail: "ok"|"missing"|"inconsistent", d}.
+async function coreDetail(api, address, listRow) {
+  const r = await safe(() => api.hc(["get", address, "--json"]), null);
+  if (!r || r.code !== 0) return { detail: "missing" };
+  const v = parseJson(r.stdout);
+  const d = isObj(v) ? (isObj(v.terminal) ? v.terminal : v) : null;
+  if (!d) return { detail: "missing" };
+  const a = str(d.address);
+  if (!a || !(a === address || address.endsWith(`/${a}`))) return { detail: "inconsistent" };
+  const fg = d.foreground;
+  const complete = Number.isInteger(d.pid) && isObj(d.labels) && Number.isFinite(d.created_ms) &&
+    typeof d.state === "string" && "parent" in d && (d.parent === null || typeof d.parent === "string") &&
+    (d.state !== "live" || (isObj(fg) && Number.isInteger(fg.pid) && typeof fg.name === "string"));
+  if (!complete) return { detail: "missing" };
+  if (listRow && typeof listRow.state === "string" && listRow.state !== d.state) return { detail: "inconsistent" };
+  return { detail: "ok", d };
+}
 
+// The App-side facts that must not move between a pass's snapshot and its action:
+// the full tab roster, every pin, focus, and the chosen tab's panes, agents and terminals.
+export function appCheck(raw, tabId) {
+  const spaces = Array.isArray(raw.spaces) ? raw.spaces : [];
+  const panes = Array.isArray(raw.panes) ? raw.panes : [];
+  const agents = Array.isArray(raw.agents) ? raw.agents : [];
+  const terms = Array.isArray(raw.terminals) ? raw.terminals : [];
+  const mine = panes.filter((p) => p?.tab === tabId).map((p) => [String(p.pane), p.terminal ?? null]).sort();
+  const addrs = new Set(mine.map((p) => p[1]).filter(Boolean));
+  const f = raw.focused;
+  return JSON.stringify({
+    roster: spaces.map((s) => [s?.id, s?.machine ?? null, (s?.tabs ?? []).map((t) => [t?.id, !!t?.settled, !!t?.active, t?.panes])]),
+    pins: [...agents.filter((g) => g?.pinned).map((g) => g.address), ...terms.filter((t) => hasPin(t?.labels)).map((t) => `L:${t.address}`)].sort(),
+    focus: f ? [f.space ?? null, f.tab ?? null, f.pane ?? null, f.terminal ?? null] : null,
+    panes: mine,
+    agents: agents.filter((g) => g?.tab === tabId || addrs.has(g?.address))
+      .map((g) => [g.address, word(g.status), g.seq ?? null, g.since ?? null, !!g.focused]).sort(),
+    terms: terms.filter((t) => addrs.has(t?.address) || addrs.has(t?.parent) || t?.labels?.["herdr.tab"] != null)
+      .map((t) => [t.address, t.state ?? null, t.parent ?? null, t.labels?.["herdr.tab"] ?? null]).sort(),
+  });
+}
+
+async function readApp(api) {
+  return {
+    spaces: await safe(() => api.spaces(), null),
+    panes: await safe(() => api.panes(), null),
+    agents: await safe(() => api.agents(), null),
+    terminals: await safe(() => api.terminals(), null),
+    machines: await safe(() => api.machines(), null),
+    focused: await safe(() => api.focused(), null),
+  };
+}
+
+export async function collect(api, salt) {
+  const raw = await readApp(api);
+  if (!Array.isArray(raw.spaces)) return { fatal: "spaces-unavailable" };
+  if (!Array.isArray(raw.panes)) return { fatal: "panes-unavailable" };
+  if (!Array.isArray(raw.agents)) return { fatal: "agents-unavailable" };
+  if (!Array.isArray(raw.terminals)) return { fatal: "terminals-unavailable" };
+
+  const inventoryGaps = new Set();
   const ready = new Map();
-  if (Array.isArray(machinesRaw)) for (const m of machinesRaw) ready.set(m?.name ?? null, m?.layout === "ready");
+  if (Array.isArray(raw.machines)) for (const m of raw.machines) ready.set(m?.name ?? "", m?.layout === "ready");
 
   const panesByTab = new Map();
-  for (const p of panesRaw) {
+  for (const p of raw.panes) {
     if (!str(p?.tab)) continue;
     if (!panesByTab.has(p.tab)) panesByTab.set(p.tab, []);
-    panesByTab.get(p.tab).push({ pane: String(p.pane), terminal: str(p.terminal), status: word(p.status) });
+    panesByTab.get(p.tab).push({ pane: String(p.pane), terminal: str(p.terminal) });
   }
 
   const spaces = [];
-  for (const s of spacesRaw) {
-    if (!str(s?.id) || !Array.isArray(s.tabs)) { errors.push("space-malformed"); continue; }
+  for (const s of raw.spaces) {
+    if (!str(s?.id) || !Array.isArray(s.tabs)) continue;
     const machine = str(s.machine);
     const tabs = [];
-    let complete = ready.get(machine) === true;
+    let complete = ready.get(machine ?? "") === true;
     for (const t of s.tabs) {
       if (!str(t?.id) || !Number.isInteger(t.panes)) { complete = false; continue; }
       tabs.push({
@@ -83,79 +142,58 @@ export async function collect(api, { screensFor = null } = {}) {
     spaces.push({ id: s.id, name: typeof s.name === "string" ? s.name : "", machine, active: !!s.active, complete, tabs });
   }
 
+  // Inventory: the App's terminals plus core's bare local list, each enriched by an exact `hc get`.
+  const appRows = new Map();
+  for (const t of raw.terminals) if (str(t?.address)) appRows.set(t.address, t);
+  const list = await coreList(api);
+  if (!list) inventoryGaps.add("");
+  const addresses = new Set([...appRows.keys(), ...(list ? list.keys() : [])]);
+  const order = [...addresses].sort();
+  const details = await pool(order, CONCURRENCY, (a) => coreDetail(api, a, machinePrefix(a) ? null : list?.get(a)));
+
   const terminals = new Map();
-  for (const t of termsRaw) {
-    const address = str(t?.address);
-    if (!address) continue;
+  order.forEach((address, i) => {
     const prefix = machinePrefix(address);
-    const c = prefix ? null : core?.get(address) ?? null;
-    const labels = { ...(c?.labels ?? {}), ...(t.labels && typeof t.labels === "object" ? t.labels : {}) };
-    const tabLabel = str(labels["herdr.tab"]);
-    const parentRaw = str(t.parent) ?? str(c?.parent);
-    const parent = parentRaw && prefix && !parentRaw.includes("/") ? `${prefix}/${parentRaw}` : parentRaw;
-    const fg = c?.foreground;
+    const app = appRows.get(address) ?? null;
+    const { detail: status0, d } = details[i];
+    let detail = status0;
+    if (!prefix && list && !list.has(address) && (app?.state ?? "live") === "live") detail = "inconsistent";
+    const appTab = str(app?.labels?.["herdr.tab"]);
+    const coreTab = str(d?.labels?.["herdr.tab"]);
+    if (appTab && coreTab && appTab !== coreTab) detail = "inconsistent";
+    if (detail === "missing") inventoryGaps.add(prefix ?? "");
+    const fg = d?.foreground;
     terminals.set(address, {
-      address, parent,
-      tab: tabLabel ? (prefix ? `${prefix}/${tabLabel}` : tabLabel) : null,
-      pinned: hasPin(t.labels) || hasPin(c?.labels),
-      state: str(t.state) ?? str(c?.state) ?? "live",
-      status: word(t.status) ?? word(c?.status),
-      statusMs: num(c?.status_ms), turn: num(c?.turn), createdMs: num(c?.created_ms),
-      reported: !!(c?.reported || t.report),
-      proc: c && Number.isInteger(c.pid) ? {
-        pid: c.pid,
-        fgPid: Number.isInteger(fg?.pid) ? fg.pid : null,
-        fgName: typeof fg?.name === "string" ? fg.name : null,
-      } : null,
+      address, detail,
+      parent: qualify(prefix, str(d?.parent) ?? str(app?.parent)),
+      tab: qualify(prefix, coreTab ?? appTab),
+      pinned: hasPin(app?.labels) || hasPin(d?.labels),
+      state: str(d?.state) ?? str(app?.state) ?? str(list?.get(address)?.state) ?? "live",
+      status: word(d?.status) ?? word(app?.status),
+      statusMs: num(d?.status_ms), turn: num(d?.turn) ?? num(list?.get(address)?.turn), createdMs: num(d?.created_ms),
+      reported: !!(d?.reported || app?.report),
+      proc: d ? { pid: d.pid, fgPid: Number.isInteger(fg?.pid) ? fg.pid : null, fgName: typeof fg?.name === "string" ? fg.name : null } : null,
     });
-  }
+  });
 
   const agents = [];
-  for (const g of agentsRaw) {
+  for (const g of raw.agents) {
     if (!str(g?.address)) continue;
     agents.push({ address: g.address, tab: str(g.tab), pinned: !!g.pinned, focused: !!g.focused,
       status: word(g.status), seq: num(g.seq), since: num(g.since) });
   }
 
-  const snap = {
-    spaces, terminals, agents, focusedTab: str(focused?.tab), errors,
-    screens: new Map(), children: new Map(), salt: "",
-  };
-
-  // Shell-shaped single-pane local tabs get two extra read-only probes:
-  // their screen (hashed in memory, never kept) and whether the shell has children.
+  // Each pane terminal's screen plus recent history, hashed at once under the
+  // state's salt. The text never leaves this function.
+  const screens = new Map();
   const targets = [];
-  for (const s of spaces) {
-    if (s.machine) continue;
-    for (const t of s.tabs) {
-      if (t.panes.length !== 1 || !t.panes[0].terminal) continue;
-      const a = t.panes[0].terminal;
-      const term = terminals.get(a);
-      if (!term?.proc || term.reported || a.includes("/")) continue;
-      if (term.proc.fgPid !== term.proc.pid || !SHELLS.has(term.proc.fgName)) continue;
-      if (screensFor && !screensFor.has(a)) continue;
-      targets.push(term);
-    }
-  }
-  for (const term of targets.slice(0, SCREEN_CAP)) {
-    const r = await safe(() => api.hc(["read", term.address]), null);
-    if (r && r.code === 0 && typeof r.stdout === "string") {
-      // Keep only a salted hash and a yes/no; the text goes out of scope here.
-      snap.screens.set(term.address, { text: r.stdout });
-    }
-    const k = await safe(() => api.exec("pgrep", ["-P", String(term.proc.pid)], { timeout: 5000 }), null);
-    snap.children.set(term.address, k?.code === 1 ? false : k?.code === 0 ? true : null);
-  }
-  return snap;
-}
+  for (const s of spaces) for (const t of s.tabs) for (const p of t.panes) if (p.terminal) targets.push(p.terminal);
+  await pool(targets.slice(0, SCREEN_CAP), CONCURRENCY, async (a) => {
+    const r = await safe(() => api.hc(["read", a, "--lines", SCREEN_LINES]), null);
+    if (r && r.code === 0 && typeof r.stdout === "string") screens.set(a, opaque(salt, r.stdout));
+  });
 
-// Replace screen text with {hash, clean} under the state's salt.
-function sealScreens(snap, salt) {
-  for (const [a, v] of snap.screens) {
-    if (typeof v.text === "string") snap.screens.set(a, { hash: opaque(salt, v.text), clean: promptLooksClean(v.text) });
-  }
-  snap.salt = salt;
-  return snap;
+  return { spaces, terminals, agents, focusedTab: str(raw.focused?.tab), screens, inventoryGaps, raw, salt };
 }
 
 export async function loadState(api, path) {
@@ -169,46 +207,60 @@ async function save(api, path, state, expected) {
   try { await api.writeTextFile(path, serializeState(state), expected); return true; } catch { return false; }
 }
 
-const newSalt = (api) => opaque(String(api.random?.() ?? Math.random()), String(api.now?.() ?? Date.now()));
-
-// One observation pass. Writes only the state file (CAS on the text it read).
-export async function scan(api, { owner, path, now, thresholdMs, write = true }) {
+// One observation pass, optionally followed by one settle:
+//   request: { tabId } — the person clicked Settle on this exact tab
+//   autoSettle: true   — settle the longest-idle actionable tab, if any
+// The settle happens only if this pass's own observation was saved (CAS),
+// the pass was quick, and the App roster/pins/focus/tab did not move.
+export async function pass(api, { owner, path, clock, thresholdMs, write = true, request = null, autoSettle = false, log = () => {} }) {
   const loaded = await loadState(api, path);
-  let prev = loaded.state;
-  if (!prev) prev = freshState(now, newSalt(api));
-  if (leaseHeldByOther(prev, owner, now)) return { passive: true, rows: [], problem: loaded.problem };
-  const snap = await collect(api);
-  if (snap.fatal) return { error: snap.fatal, rows: [], problem: loaded.problem };
-  sealScreens(snap, prev.salt);
-  const { state, rows, globalReset } = observe(prev, snap, now, { thresholdMs });
-  for (const r of rows) r.closeBlockers = r.candidate ? closeBlockers(snap, r) : null;
-  state.lease = { owner, until: now + MAX_GAP_MS };
+  const t0 = clock();
+  const prev = loaded.state ?? freshState(t0, opaque(String(Math.random()), String(t0)));
+  const base = { rows: [], problem: loaded.problem, action: null };
+  const refuse = (why) => (request ? done(log, request.tabId, { ok: false, why }) : null);
+  if (leaseHeldByOther(prev, owner, t0)) return { ...base, passive: true, action: refuse("another-observer") };
+  const snap = await collect(api, prev.salt);
+  if (snap.fatal) return { ...base, error: snap.fatal, action: refuse(snap.fatal) };
+  const t1 = clock();
+  if (t1 < t0) return { ...base, error: "clock-backwards", action: refuse("clock-backwards") };
+  if (t1 - t0 > MAX_PASS_MS) return { ...base, error: "pass-too-slow", action: refuse("pass-too-slow") };
+
+  // Credit the observation to the start of the pass, never later.
+  const { state, rows, globalReset } = observe(prev, snap, t0, { thresholdMs });
+  state.lease = { owner, until: t0 + MAX_GAP_MS };
   const saved = write ? await save(api, path, state, loaded.text) : false;
-  return { rows, state, saved, globalReset, problem: loaded.problem, errors: snap.errors };
-}
+  const result = { rows, state, saved, globalReset, problem: loaded.problem, action: null };
 
-// The only mutating path: one explicit action on one exact tab id, after a
-// fresh recheck of topology, protections and the stored observation.
-export async function act(api, { owner, path, now, thresholdMs, tabId, action, log = () => {} }) {
-  if (action !== "settle" && action !== "close") return { ok: false, why: "unknown-action" };
-  if (typeof tabId !== "string" || !tabId) return { ok: false, why: "bad-id" };
-  const loaded = await loadState(api, path);
-  if (!loaded.state) return done(log, action, tabId, { ok: false, why: `state-${loaded.problem}` });
-  if (leaseHeldByOther(loaded.state, owner, now)) return done(log, action, tabId, { ok: false, why: "another-observer" });
-  const snap = await collect(api);
-  if (snap.fatal) return done(log, action, tabId, { ok: false, why: snap.fatal });
-  sealScreens(snap, loaded.state.salt);
-  const v = recheck(loaded.state, snap, tabId, action, now, { thresholdMs });
-  if (!v.ok) return done(log, action, tabId, v);
-  // No `confirmed`: Herdr keeps its own confirmation behaviour.
+  let target = null;
+  if (request) target = rows.find((r) => r.id === request.tabId) ?? { missing: request.tabId };
+  else if (autoSettle) target = rows.filter((r) => r.actionable && !r.settled).sort((a, b) => b.idleMs - a.idleMs)[0] ?? null;
+  if (!target) return result;
+  const tabId = target.missing ?? target.id;
+  if (!saved) { result.action = done(log, tabId, { ok: false, why: "state-not-saved" }); return result; }
+  const why = settleBlocker(target.missing ? null : target);
+  if (why) { result.action = done(log, tabId, { ok: false, why }); return result; }
+
+  // Last look, with no await between it and the command.
+  const t2 = clock();
+  if (t2 < t0 || t2 - t0 > MAX_PASS_MS) { result.action = done(log, tabId, { ok: false, why: "observation-stale" }); return result; }
+  let fresh;
+  try {
+    fresh = { spaces: api.spaces(), panes: api.panes(), agents: api.agents(), terminals: api.terminals(), focused: api.focused() };
+  } catch {
+    result.action = done(log, tabId, { ok: false, why: "app-unavailable" }); return result;
+  }
+  if (appCheck(fresh, tabId) !== appCheck(snap.raw, tabId)) {
+    result.action = done(log, tabId, { ok: false, why: "moved" }); return result;
+  }
   let r;
-  try { r = await api.run(action === "close" ? "tab.close" : "tab.settle", { id: tabId }); } catch { r = { error: "run-failed" }; }
+  try { r = await api.run("tab.settle", { id: tabId }); } catch { r = { error: "run-failed" }; }
   const failed = !!(r && typeof r === "object" && (r.error || r.ok === false));
-  return done(log, action, tabId, failed ? { ok: false, why: "command-failed" } : { ok: true, why: null });
+  result.action = done(log, tabId, failed ? { ok: false, why: "command-failed" } : { ok: true, why: null });
+  return result;
 }
 
-function done(log, action, tabId, result) {
+function done(log, tabId, result) {
   // Sanitized: an opaque tab id and a reason code, never names or text.
-  log(`tab-steward: ${action} ${tabId} ${result.ok ? "ok" : `refused:${result.why}`}`);
-  return result;
+  log(`tab-steward: settle ${tabId} ${result.ok ? "ok" : `refused:${result.why}`}`);
+  return { tabId, ...result };
 }

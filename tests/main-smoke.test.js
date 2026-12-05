@@ -28,8 +28,7 @@ const STUBS = {
     export const readTextFile = async () => { throw new Error("none"); };
     export const writeTextFile = async (...a) => { h().writes.push(a[0]); };
     export const hc = async () => ({ code: 1, stdout: "", stderr: "" });
-    export const exec = async () => ({ code: 3, stdout: "", stderr: "" });
-    export const run = async (...a) => { h().runs.push(a); };
+        export const run = async (...a) => { h().runs.push(a); };
     export const spaces = () => []; export const panes = () => []; export const agents = () => [];
     export const terminals = () => []; export const focused = () => null; export const machines = () => [];
     export const theme = () => new Proxy({}, { get: (_t, k) => "#" + String(k) });`,
@@ -92,14 +91,20 @@ test("live mode: ~60s timer, report-only shows candidates without action control
   assert.deepEqual(log.find((e) => e[0] === "timer"), ["timer", 60000]);
   assert.equal(v.threshold, 72 * 3600 * 1000, "idleHours cannot lower the threshold");
   await new Promise((r) => setImmediate(r));
-  v.result = { rows: [{ id: "tA", name: "n", spaceName: "s", candidate: true, idleMs: 73 * 3600e3, protections: [], kind: "shell", closeBlockers: [], settled: false }], saved: true };
+  v.result = { rows: [
+    { id: "tA", name: "n", spaceName: "s", candidate: true, actionable: true, idleMs: 73 * 3600e3, protections: [], reviewOnly: [], kind: "shell", settled: false },
+    { id: "tR", name: "r", spaceName: "s", candidate: true, actionable: false, idleMs: 74 * 3600e3, protections: [], reviewOnly: ["remote"], kind: "agent", settled: false },
+  ], saved: true };
   v.busy = false;
+  assert.equal(v.mode, "report");
   let tree = v.render(fakeCx(log));
-  assert.ok(!ids(tree).some((i) => /^(show|settle|close|confirm)-/.test(i)));
-  assert.match(texts(tree).join("|"), /plain shell · may close/);
-  v.actions = true;
+  assert.ok(!ids(tree).some((i) => /^(show|settle)-/.test(i)));
+  assert.match(texts(tree).join("|"), /shell · may settle/);
+  assert.match(texts(tree).join("|"), /review only · remote/);
+  v.mode = "manual";
   tree = v.render(fakeCx(log));
   const all = ids(tree);
-  assert.ok(all.includes("settle-tA") && all.includes("close-tA") && !all.includes("confirm-tA"));
+  assert.ok(all.includes("settle-tA") && !all.includes("settle-tR") && all.includes("show-tR"));
+  assert.ok(!all.some((i) => /close|confirm/.test(i)));
   assert.deepEqual(globalThis.__herdr.runs, []);
 });

@@ -1,6 +1,6 @@
 {
   "title": "Tab Steward",
-  "description": "Watches tabs for 72 hours of continuous, sampled idleness and lists them for review. Report-only until you turn actions on; then settle any candidate, or close a plain idle shell after a fresh recheck and confirmation.",
+  "description": "Watches tabs for 72 hours of continuous, sampled idleness and lists them for review. Report-only by default; opt in to settling idle tabs by hand or automatically (one per pass). Settled tabs keep running; nothing is closed.",
   "place": "right",
   "size": 300
 }
