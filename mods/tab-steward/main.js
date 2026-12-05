@@ -24,6 +24,7 @@ export default class TabSteward extends View {
     this.threshold = idleThreshold(Number(props?.idleHours) * HOUR);
     this.owner = `copy-${Math.random().toString(36).slice(2)}`;
     this.result = null;
+    this.memory = {}; // survives failed state writes: a failed pass still restarts clocks
     this.busy = false;
     this.note = "";
     const saved = localStorage.getItem(MODE_KEY);
@@ -43,7 +44,10 @@ export default class TabSteward extends View {
       try {
         this.result = await pass(api, {
           owner: this.owner, path: this.path, clock: () => Date.now(), thresholdMs: this.threshold,
-          request, autoSettle: !request && this.mode === "auto", log: (line) => console.log(line),
+          request, autoSettle: !request && this.mode === "auto", memory: this.memory,
+          // Read again right before the command: switching modes mid-pass stops it.
+          allowed: request ? () => this.mode !== "report" : () => this.mode === "auto",
+          log: (line) => console.log(line),
         });
       } catch {
         this.result = { error: "scan-failed", rows: [] };

@@ -185,17 +185,18 @@ test("a gap longer than ~2.5 scans resets every tab; a gap at the limit does not
   assert.equal(row(r, "tA").idleMs, 0);
 });
 
-test("missing snapshots are not saved and become a gap", async () => {
+test("missing snapshots are never credited: continuity is cleared on disk", async () => {
   const api = fakeApi(world());
   await scanRange(api, T0, T0 + 5 * SCAN_MS);
-  const saved = api.files.get(PATH);
   const real = api.spaces;
   api.spaces = () => { throw new Error("unavailable"); };
   for (let i = 6; i <= 9; i++) assert.equal((await scanAt(api, T0 + i * SCAN_MS)).error, "spaces-unavailable");
-  assert.equal(api.files.get(PATH), saved);
+  const s = parseState(api.files.get(PATH)).state;
+  assert.deepEqual(s.tabs, {});
+  assert.equal(s.lastScan, null);
   api.spaces = real;
   const r = await scanAt(api, T0 + 10 * SCAN_MS);
-  assert.equal(r.globalReset, "observation-gap");
+  assert.equal(row(r, "tA").idleMs, 0);
 });
 
 test("core down: screens unread, clocks restart", async () => {
@@ -223,12 +224,11 @@ test("a multi-second pass is credited to its start; a too-slow pass is discarded
   w.onHc = () => { now += 2000; };
   let r = await pass(api, { owner: OWNER, path: PATH, clock: () => now });
   assert.equal(row(r, "tA").idleMs, SCAN_MS);
-  const before = api.files.get(PATH);
   now = T0 + 2 * SCAN_MS;
   w.onHc = () => { now += MAX_PASS_MS; };
   r = await pass(api, { owner: OWNER, path: PATH, clock: () => now });
   assert.equal(r.error, "pass-too-slow");
-  assert.equal(api.files.get(PATH), before);
+  assert.deepEqual(parseState(api.files.get(PATH)).state.tabs, {});
 });
 
 test("malformed or unreadable state starts over", async () => {
@@ -499,4 +499,145 @@ test("observe is pure: prior state is not mutated", () => {
   const before = JSON.stringify(prev);
   observe(prev, { spaces: [], terminals: new Map(), agents: [], screens: new Map(), inventoryGaps: new Set(), focusedTab: null }, T0);
   assert.equal(JSON.stringify(prev), before);
+});
+
+// ---------- Core last look (App view unchanged) ----------
+
+async function settleWithHook(hook) {
+  const { w, api, now } = await aged();
+  hook(w, api);
+  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  return { r, api, w };
+}
+const duringRead = (mutate) => (w) => {
+  w.onHc = (args) => { if (args[0] === "read" && args[1] === "t9") { mutate(w); w.onHc = null; } };
+};
+const duringSave = (mutate) => (w, api) => {
+  const real = api.writeTextFile;
+  api.writeTextFile = async (...a) => { await real(...a); mutate(w); api.writeTextFile = real; };
+};
+
+for (const [name, hook] of [
+  ["Core-only pin on the root appears during screen reads", duringRead((w) => { w.core[0].labels["herdr.pinned"] = ""; })],
+  ["a Core-only descendant goes live during the save", duringSave((w) => { w.core.push(rich("t50", 150, "node", {}, { parent: "t1" })); })],
+  ["a Core-only terminal gets a late tab label", duringRead((w) => { w.core.push(rich("t51", 151, "bash", { "herdr.tab": "tA" })); })],
+  ["the root's foreground process changes in Core only", duringRead((w) => { w.core[0].foreground = { pid: 900, name: "vim" }; })],
+  ["an unrelated terminal's parent changes in Core only", duringRead((w) => { w.core[2].parent = "t1"; })],
+]) {
+  test(`settle refused (core-moved) when ${name}`, async () => {
+    const { r, api } = await settleWithHook(hook);
+    assert.equal(r.action.why, "core-moved");
+    assert.deepEqual(api.calls.run, []);
+  });
+}
+
+test("settle refused when fresh Core details are unavailable or inconsistent", async () => {
+  const { r, api } = await settleWithHook(duringSave((w) => { w.getFails.add("t9"); }));
+  assert.equal(r.action.why, "core-inventory-incomplete");
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("settle refused when the observation is invalidated after it was saved", async () => {
+  const { api, now } = await aged();
+  const real = api.writeTextFile;
+  api.writeTextFile = async (p, t, e) => {
+    await real(p, t, e);
+    const s = parseState(t).state;
+    api.files.set(p, serializeState({ ...s, tabs: {}, lastScan: null })); // a concurrent invalidation
+    api.writeTextFile = real;
+  };
+  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  assert.equal(r.action.why, "state-changed");
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("positive control: unrelated Core churn (another terminal's turn) does not block a settle", async () => {
+  const { r, api } = await settleWithHook(duringRead((w) => { w.core[2].turn = 42; }));
+  assert.equal(r.action.ok, true);
+  assert.deepEqual(api.calls.run, [["tab.settle", { id: "tA" }]]);
+  const i = api.calls.hc.findLastIndex((a) => a[0] === "read");
+  const tail = api.calls.hc.slice(i + 1).map((a) => a[0]);
+  assert.deepEqual(tail, ["ls", "get", "get", "get"], "fresh ls + get after the screen reads");
+});
+
+test("unrelated inconsistent Core record makes local tabs review-only (parent possibly unknown)", async () => {
+  const { api, now } = await aged((w) => { w.core[2].labels["herdr.tab"] = "tZ"; });
+  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  assert.ok(row(r, "tA").reviewOnly.includes("inventory-incomplete"));
+  assert.equal(r.action.ok, false);
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("switching to report-only while an action pass is in flight stops the settle", async () => {
+  const { api, now } = await aged();
+  let n = 0;
+  const r = await scanAt(api, now, { request: { tabId: "tA" }, allowed: () => n++ === 0 });
+  assert.equal(r.action.why, "mode-changed");
+  assert.deepEqual(api.calls.run, []);
+});
+
+// ---------- failed passes break continuity ----------
+
+const failures = [
+  ["Herdr data unavailable", (api, w, now) => {
+    const real = api.spaces; api.spaces = () => { throw new Error("x"); };
+    return [now, () => { api.spaces = real; }];
+  }],
+  ["a pass that takes too long", (api, w, now) => {
+    let t = now; w.onHc = () => { t += MAX_PASS_MS; };
+    return [() => t, () => { w.onHc = null; }];
+  }],
+  ["a clock running backwards mid-pass", (api, w, now) => {
+    let t = now; w.onHc = () => { t -= 1000; };
+    return [() => t, () => { w.onHc = null; }];
+  }],
+];
+for (const [name, setup] of failures) {
+  test(`a good pass soon after a failed one (${name}) restarts every clock`, async () => {
+    const { w, api, now } = await aged();
+    const memory = {};
+    await pass(api, { owner: OWNER, path: PATH, clock: () => now, memory });
+    const [clk, restore] = setup(api, w, now + SCAN_MS);
+    const bad = await pass(api, { owner: OWNER, path: PATH, clock: typeof clk === "function" ? clk : () => clk, memory });
+    assert.ok(bad.error);
+    restore();
+    const r = await pass(api, { owner: OWNER, path: PATH, clock: () => now + 2 * SCAN_MS, memory, request: { tabId: "tA" } });
+    assert.equal(r.globalReset, "previous-pass-failed");
+    assert.equal(row(r, "tA").idleMs, 0);
+    assert.equal(r.action.ok, false);
+    // A different copy (or a restart) also restarts: continuity was cleared on disk.
+    const other = await pass(api, { owner: OWNER, path: PATH, clock: () => now + 3 * SCAN_MS, memory: {} });
+    assert.equal(row(other, "tA").idleMs, SCAN_MS);
+    assert.deepEqual(api.calls.run, []);
+  });
+}
+
+test("if clearing continuity on disk fails, the same copy still restarts; a fresh copy within 150 s does not", async () => {
+  const { api, now } = await aged();
+  const memory = {};
+  const realSpaces = api.spaces, realWrite = api.writeTextFile;
+  api.spaces = () => { throw new Error("x"); };
+  api.writeTextFile = async () => { throw new Error("disk"); };
+  await pass(api, { owner: OWNER, path: PATH, clock: () => now, memory });
+  assert.equal(memory.resetPending, true);
+  api.spaces = realSpaces;
+  // Documented limit: a restarted copy only sees the last saved sample and the 150 s rule.
+  const crashed = await pass(api, { owner: OWNER, path: PATH, clock: () => now + SCAN_MS, memory: {}, write: false });
+  assert.ok(row(crashed, "tA").idleMs > MIN_IDLE_MS);
+  api.writeTextFile = realWrite;
+  const r = await pass(api, { owner: OWNER, path: PATH, clock: () => now + SCAN_MS, memory });
+  assert.equal(row(r, "tA").idleMs, 0);
+  assert.equal(memory.resetPending, false);
+});
+
+test("a failed pass under another copy's lease writes nothing", async () => {
+  const { api, now } = await aged();
+  const s = parseState(api.files.get(PATH)).state;
+  s.lease = { owner: "copy-other", until: now + 10 * SCAN_MS };
+  api.files.set(PATH, serializeState(s));
+  const before = api.files.get(PATH);
+  api.spaces = () => { throw new Error("x"); };
+  const r = await scanAt(api, now);
+  assert.equal(r.passive, true);
+  assert.equal(api.files.get(PATH), before);
 });

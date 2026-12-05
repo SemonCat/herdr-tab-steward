@@ -161,7 +161,8 @@ export async function collect(api, salt) {
     const appTab = str(app?.labels?.["herdr.tab"]);
     const coreTab = str(d?.labels?.["herdr.tab"]);
     if (appTab && coreTab && appTab !== coreTab) detail = "inconsistent";
-    if (detail === "missing") inventoryGaps.add(prefix ?? "");
+    // Missing or contradictory details anywhere leave pins/parents unknown for the whole machine.
+    if (detail !== "ok") inventoryGaps.add(prefix ?? "");
     const fg = d?.foreground;
     terminals.set(address, {
       address, detail,
@@ -193,7 +194,36 @@ export async function collect(api, salt) {
     if (r && r.code === 0 && typeof r.stdout === "string") screens.set(a, opaque(salt, r.stdout));
   });
 
-  return { spaces, terminals, agents, focusedTab: str(raw.focused?.tab), screens, inventoryGaps, raw, salt };
+  const core = { keys: list ? [...list.keys()].sort() : null, details: new Map() };
+  order.forEach((a, i) => { if (!machinePrefix(a)) core.details.set(a, details[i]); });
+  return { spaces, terminals, agents, focusedTab: str(raw.focused?.tab), screens, inventoryGaps, raw, core, salt };
+}
+
+// Core-side facts that must not move between a pass's read and its action:
+// the exact local row set, and per row its detail status, pin, parent, tab
+// label and state; for the target's own terminals also process and status.
+export function coreView(keys, details, focus) {
+  return JSON.stringify(keys.map((a) => {
+    const x = details.get(a) ?? { detail: "missing" };
+    const d = x.d;
+    const v = [a, x.detail, hasPin(d?.labels), d?.parent ?? null, d?.labels?.["herdr.tab"] ?? null, d?.state ?? null];
+    if (focus.has(a)) {
+      v.push(d?.pid ?? null, d?.foreground?.pid ?? null, d?.foreground?.name ?? null, d?.created_ms ?? null,
+        word(d?.status), d?.status_ms ?? null, d?.turn ?? null);
+    }
+    return v;
+  }));
+}
+
+// A fresh, bounded local `hc ls` + `hc get` for the last look before acting.
+async function freshCore(api) {
+  const list = await coreList(api);
+  if (!list) return null;
+  const keys = [...list.keys()].sort();
+  const got = await pool(keys, CONCURRENCY, (a) => coreDetail(api, a, list.get(a)));
+  const details = new Map(keys.map((a, i) => [a, got[i]]));
+  if (got.some((x) => x.detail !== "ok")) return null;
+  return { keys, details };
 }
 
 export async function loadState(api, path) {
@@ -210,25 +240,47 @@ async function save(api, path, state, expected) {
 // One observation pass, optionally followed by one settle:
 //   request: { tabId } — the person clicked Settle on this exact tab
 //   autoSettle: true   — settle the longest-idle actionable tab, if any
+//   memory: {}         — kept by the caller across passes (see resetPending)
+//   allowed: () => bool — read right before the command (mode still permits it)
+// A failed pass (Herdr data unavailable, clock backwards, too slow) breaks
+// continuity: the next good pass restarts every clock, even within 150 s.
 // The settle happens only if this pass's own observation was saved (CAS),
-// the pass was quick, and the App roster/pins/focus/tab did not move.
-export async function pass(api, { owner, path, clock, thresholdMs, write = true, request = null, autoSettle = false, log = () => {} }) {
+// Core and the App did not move since the pass read them, and it is quick.
+export async function pass(api, {
+  owner, path, clock, thresholdMs, write = true, request = null, autoSettle = false,
+  memory = {}, allowed = () => true, log = () => {},
+}) {
   const loaded = await loadState(api, path);
   const t0 = clock();
   const prev = loaded.state ?? freshState(t0, opaque(String(Math.random()), String(t0)));
   const base = { rows: [], problem: loaded.problem, action: null };
   const refuse = (why) => (request ? done(log, request.tabId, { ok: false, why }) : null);
   if (leaseHeldByOther(prev, owner, t0)) return { ...base, passive: true, action: refuse("another-observer") };
+
+  const fail = async (why) => {
+    memory.resetPending = true;
+    // Best effort: clear continuity on disk too, only from the text we read (CAS).
+    if (write && loaded.state) {
+      const cleared = { ...prev, tabs: {}, lastScan: null, lease: { owner, until: t0 + MAX_GAP_MS } };
+      await save(api, path, cleared, loaded.text);
+    }
+    return { ...base, error: why, action: refuse(why) };
+  };
   const snap = await collect(api, prev.salt);
-  if (snap.fatal) return { ...base, error: snap.fatal, action: refuse(snap.fatal) };
+  if (snap.fatal) return fail(snap.fatal);
   const t1 = clock();
-  if (t1 < t0) return { ...base, error: "clock-backwards", action: refuse("clock-backwards") };
-  if (t1 - t0 > MAX_PASS_MS) return { ...base, error: "pass-too-slow", action: refuse("pass-too-slow") };
+  if (t1 < t0) return fail("clock-backwards");
+  if (t1 - t0 > MAX_PASS_MS) return fail("pass-too-slow");
 
   // Credit the observation to the start of the pass, never later.
-  const { state, rows, globalReset } = observe(prev, snap, t0, { thresholdMs });
+  const after = memory.resetPending ? { ...prev, tabs: {}, lastScan: null } : prev;
+  const observed = observe(after, snap, t0, { thresholdMs });
+  const { state, rows } = observed;
+  const globalReset = memory.resetPending ? "previous-pass-failed" : observed.globalReset;
   state.lease = { owner, until: t0 + MAX_GAP_MS };
+  const savedText = serializeState(state);
   const saved = write ? await save(api, path, state, loaded.text) : false;
+  if (saved) memory.resetPending = false;
   const result = { rows, state, saved, globalReset, problem: loaded.problem, action: null };
 
   let target = null;
@@ -236,22 +288,32 @@ export async function pass(api, { owner, path, clock, thresholdMs, write = true,
   else if (autoSettle) target = rows.filter((r) => r.actionable && !r.settled).sort((a, b) => b.idleMs - a.idleMs)[0] ?? null;
   if (!target) return result;
   const tabId = target.missing ?? target.id;
-  if (!saved) { result.action = done(log, tabId, { ok: false, why: "state-not-saved" }); return result; }
+  const stop = (why) => { result.action = done(log, tabId, { ok: false, why }); return result; };
+  if (!saved) return stop("state-not-saved");
   const why = settleBlocker(target.missing ? null : target);
-  if (why) { result.action = done(log, tabId, { ok: false, why }); return result; }
+  if (why) return stop(why);
+  if (!allowed()) return stop("mode-changed");
 
-  // Last look, with no await between it and the command.
+  // Core last look: exact local row set, pins, parents, tab labels, and the
+  // target's own processes and statuses must match what this pass read.
+  const focus = new Set([...target.members, ...target.descendants]);
+  const fc = await freshCore(api);
+  if (!fc || !snap.core.keys) return stop("core-inventory-incomplete");
+  if (coreView(fc.keys, fc.details, focus) !== coreView(snap.core.keys, snap.core.details, focus)) return stop("core-moved");
+  // Nobody invalidated or advanced the observation since we saved it.
+  if ((await loadState(api, path)).text !== savedText) return stop("state-changed");
+
+  // Final look, with no await between it and the command.
   const t2 = clock();
-  if (t2 < t0 || t2 - t0 > MAX_PASS_MS) { result.action = done(log, tabId, { ok: false, why: "observation-stale" }); return result; }
+  if (t2 < t0 || t2 - t0 > MAX_PASS_MS) return stop("observation-stale");
+  if (!allowed()) return stop("mode-changed");
   let fresh;
   try {
     fresh = { spaces: api.spaces(), panes: api.panes(), agents: api.agents(), terminals: api.terminals(), focused: api.focused() };
   } catch {
-    result.action = done(log, tabId, { ok: false, why: "app-unavailable" }); return result;
+    return stop("app-unavailable");
   }
-  if (appCheck(fresh, tabId) !== appCheck(snap.raw, tabId)) {
-    result.action = done(log, tabId, { ok: false, why: "moved" }); return result;
-  }
+  if (appCheck(fresh, tabId) !== appCheck(snap.raw, tabId)) return stop("moved");
   let r;
   try { r = await api.run("tab.settle", { id: tabId }); } catch { r = { error: "run-failed" }; }
   const failed = !!(r && typeof r === "object" && (r.error || r.ok === false));

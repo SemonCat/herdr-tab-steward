@@ -44,9 +44,17 @@ Every settle, manual or automatic, runs only at the end of a fresh pass, and
 only when all of these hold:
 
 - the pass's own observation was saved with compare-and-swap (a lost CAS means no action)
-- the pass finished within 30 s
 - the tab is still an actionable candidate in that pass
-- right before the command, with no await in between, the App's full tab roster, every pin, focus and the chosen tab's panes, agents and terminals still match what the pass read
+- the mode still allows it (switching to Report-only mid-pass stops the action)
+- a fresh local `hc ls` plus `hc get` for every row matches what the pass read:
+  - the exact same set of rows
+  - each row's detail status, pin label, parent, `herdr.tab` label and state
+  - the target's own terminals' pid, foreground, creation time, status and turn
+
+  A Core-only pin, a new descendant, a late tab label, or any missing or inconsistent record refuses the action.
+- the state file still holds exactly what this pass saved, so no concurrent invalidation happened
+- the pass, including these checks, is still within 30 s of its start
+- last, with no await in between, the App's full tab roster, every pin, focus and the chosen tab's panes, agents and terminals still match what the pass read
 
 The command targets the exact tab id.
 
@@ -68,8 +76,19 @@ The clock restarts when any of these happens:
   - the pin set or descendant set
   - the opaque fingerprint of the screen plus its last 40 lines of history, for every pane terminal, agents included
 - a screen can't be read, or the details for a terminal contradict each other (a different address, or App and core disagreeing about its tab)
-- the gap between saved samples exceeds **150 s** (about 2.5 scans), the clock goes backwards, a pass takes over 30 s, or the state file is malformed or unreadable
+- the gap between saved samples exceeds **150 s** (about 2.5 scans), or the state file is malformed or unreadable
+- a pass **fails**: Herdr data is unavailable, the clock runs backwards, or the pass takes over 30 s. The next good pass restarts every clock, even if it comes within 150 s. The copy that owns the lease clears continuity on disk (CAS on the text it read). It also remembers the failure in memory, in case that write fails.
 - the machine layout is not `ready`, or the pane count disagrees with the roster
+
+**Storage errors and crashes.** Continuity lives in the last state the mod
+saved successfully. A pass that observes fine but can't save leaves the
+earlier saved sample in place. The next pass is still measured against it,
+so a 150 s gap rule applies across the unsaved pass. If the app crashes or
+restarts, the in-memory failure flag is lost. A new copy that starts within
+150 s of the last *saved* sample continues that tab's clock. So does one
+that starts after a failed pass whose clearing write also failed. Later than
+150 s, every clock restarts. Up to 150 s between samples is accepted as
+observed time, by design.
 
 The 72-hour minimum is fixed. The `idleHours` prop can raise it but never
 lower it.
@@ -129,5 +148,7 @@ a bare `hc ls` and a rich `hc get`. They use a fake clock and cover:
 - input/output fingerprint changes, last and last-visible tab, and remote tabs
 - manual and automatic settle (at most one per pass)
 - refusal on drift during awaited queries, on a lost CAS and on a stale observation
+- refusal when a Core-only pin, descendant, late label or process change happens while the App view stays the same, with an unrelated-churn positive control
+- a failed intervening pass restarting clocks, and a mode switch during an in-flight pass
 - a source check that no destructive command exists
 - a smoke test of `main.js` with stubbed `gpui-kit`/`herdr` modules
