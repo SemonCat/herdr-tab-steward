@@ -3,6 +3,12 @@
   "private": true,
   "type": "module",
   "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "tab-steward": "bin/tab-steward.js"
+  },
   "scripts": {
     "test": "node --test tests/"
   }

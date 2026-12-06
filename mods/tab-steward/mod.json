@@ -1,6 +1,6 @@
 {
   "title": "Tab Steward",
-  "description": "Closes tabs idle for a configurable observed time (default one week). Always on once mounted, with nothing to arm: every unpinned tab counts down, and one is closed only when fresh rechecks prove it safe; otherwise it is settled (still running) or kept, with the reason shown. Pin a tab, or label its terminal herdr.disposable=0, to keep it.",
+  "description": "Status panel for the headless Tab Steward observer on each host: idle candidates, blockers and finished-terminal expiry. May settle (hide, still running) one idle plain-shell tab per minute when the host attestation and the App agree. Never closes a tab or kills a terminal.",
   "place": "right",
   "size": 300
 }
