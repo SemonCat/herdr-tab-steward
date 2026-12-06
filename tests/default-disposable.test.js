@@ -22,7 +22,7 @@ async function run(api, from, to, o = {}, step = MAX_GAP_MS) {
 const row = (r, id) => r.rows.find((x) => x.id === id);
 const closes = (api) => api.calls.run.filter((c) => c[0] === "tab.close");
 const settles = (api) => api.calls.run.filter((c) => c[0] === "tab.settle");
-const armed = { closeArmed: true };
+const armed = { closeArmed: true, scope: "unpinned" };
 
 // Herdr marks a settled tab settled; the shared fake only models closes.
 function settling(w, api) {
@@ -73,11 +73,28 @@ test("unarmed: no countdown at all, and nothing runs", async () => {
   assert.deepEqual(api.calls.run, []);
 });
 
-test("pgrep runs for unlabeled local plain shells without any designation", async () => {
+test("armed unpinned: pgrep runs for unlabeled local plain shells without any designation", async () => {
   const api = fakeApi(world());
-  await at(api, T0);
+  await at(api, T0, armed);
   const pids = api.calls.exec.map((c) => c[2]).sort();
   assert.deepEqual(pids, ["101", "109"], "both bash and zsh roots, not the node agent");
+});
+
+test("unarmed and legacy arms: no pgrep for unlabeled shells, and the same fingerprints as before", async () => {
+  const w = world();
+  const api = fakeApi(w);
+  await run(api, T0, T0 + 2 * MAX_GAP_MS);
+  await at(api, T0 + 3 * MAX_GAP_MS, { closeArmed: true });
+  assert.deepEqual(api.calls.exec, [], "no child polling at all without a designated root");
+  // Arming "unpinned" probes, but the probes aren't fingerprinted: no idle reset.
+  const before = parseState(api.files.get(PATH)).state.tabs.tA;
+  const r = await at(api, T0 + 4 * MAX_GAP_MS, armed);
+  assert.ok(api.calls.exec.length > 0);
+  assert.equal(row(r, "tA").idleMs, 4 * MAX_GAP_MS, "the idle clock kept running");
+  assert.equal(parseState(api.files.get(PATH)).state.tabs.tA.sig, before.sig);
+  // And disarming again leaves the idle clock alone too.
+  const r2 = await at(api, T0 + 5 * MAX_GAP_MS);
+  assert.equal(row(r2, "tA").idleMs, 5 * MAX_GAP_MS);
 });
 
 // ---------- the threshold, and what happens at it ----------
@@ -139,7 +156,7 @@ test("the optional prompt evidence turns the same unlabeled countdown into a rea
   const api = fakeApi(w);
   await run(api, T0, T0 + TH - MAX_GAP_MS, armed);
   // Added late: a label change restarts the clock, so evidence never buys time.
-  w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  w.core[0].labels["herdr.idle.prompt"] = PROMPT;
   let r = await at(api, T0 + TH, armed);
   assert.equal(row(r, "tA").closeIdleMs, 0);
   assert.deepEqual(api.calls.run, []);
@@ -173,26 +190,41 @@ test("exempt: an agent pin stops that tab's countdown", async () => {
   assert.equal(row(r, "tB").countdown, false);
 });
 
-for (const [name, mutate, why] of [
-  ["last tab", (w) => { w.spaces[0].tabs = [w.spaces[0].tabs[0]]; w.focused.tab = null; }, "last-tab"],
-  ["last visible tab", (w) => { w.spaces[0].tabs[1].settled = true; w.spaces[0].tabs[2].settled = true; }, "last-visible-tab"],
+for (const [name, mutate, restore, why] of [
+  ["last tab", (w) => { w.spaces[0].tabs = [w.spaces[0].tabs[0]]; w.focused.tab = null; },
+    (w, keep) => { w.spaces[0].tabs.push(keep[1]); }, "last-tab"],
+  ["last visible tab", (w) => { w.spaces[0].tabs[1].settled = true; w.spaces[0].tabs[2].settled = true; },
+    (w) => { w.spaces[0].tabs[1].settled = false; }, "last-visible-tab"],
 ]) {
-  test(`final exception: ${name} counts down but is neither closed nor settled (${why})`, async () => {
+  test(`exempt while protected: ${name} (${why}); a sibling appearing needs a full new threshold`, async () => {
     const w = world();
-    w.core[0].labels["herdr.disposable.prompt"] = PROMPT; // even with evidence
+    w.core[0].labels["herdr.idle.prompt"] = PROMPT; // even with evidence
+    const keep = w.spaces[0].tabs.slice();
     mutate(w);
     const api = settling(w, fakeApi(w));
-    const r = await run(api, T0, T0 + 2 * TH, armed);
-    assert.equal(row(r, "tA").countdown, true);
-    assert.ok(row(r, "tA").closeIdleMs >= TH);
+    let r = await run(api, T0, T0 + 2 * TH, armed);
+    assert.equal(row(r, "tA").closeExempt, why);
+    assert.equal(row(r, "tA").countdown, false);
     assert.ok(row(r, "tA").closeBlockers.includes(why));
     assert.deepEqual(api.calls.run, []);
+    // A sibling appears (or is unsettled): the protection lifts and the
+    // countdown starts from zero — it never inherits the protected time.
+    restore(w, keep);
+    r = await at(api, T0 + 2 * TH + MAX_GAP_MS, armed);
+    assert.equal(row(r, "tA").closeExempt, null);
+    assert.equal(row(r, "tA").closeIdleMs, 0);
+    assert.equal(row(r, "tA").reset, "changed", "the protection is in the fingerprint");
+    r = await run(api, T0 + 2 * TH + 2 * MAX_GAP_MS, T0 + 3 * TH, armed);
+    assert.ok(row(r, "tA").closeIdleMs < TH);
+    assert.deepEqual(api.calls.run, [], "no attempt before a full threshold");
+    r = await run(api, T0 + 3 * TH + MAX_GAP_MS, T0 + 3 * TH + 2 * MAX_GAP_MS, armed);
+    assert.deepEqual(closes(api), [["tab.close", { id: "tA" }]]);
   });
 }
 
 test("the active, focused tab never reaches the threshold", async () => {
   const w = world();
-  w.core[2].labels["herdr.disposable.prompt"] = "x$";
+  w.core[2].labels["herdr.idle.prompt"] = "x$";
   const api = settling(w, fakeApi(w));
   const r = await run(api, T0, T0 + 3 * TH, armed);
   assert.equal(row(r, "tX").closeIdleMs, 0);
@@ -202,7 +234,7 @@ test("the active, focused tab never reaches the threshold", async () => {
 // ---------- known draft, workload, missing evidence: no close, no settle ----------
 
 const hazards = [
-  ["a draft on a tab with a declared prompt", (w) => { w.core[0].labels["herdr.disposable.prompt"] = PROMPT; w.screens.t1 += "rm -rf build"; }, "prompt-mismatch"],
+  ["a draft on a tab with a declared prompt", (w) => { w.core[0].labels["herdr.idle.prompt"] = PROMPT; w.screens.t1 += "rm -rf build"; }, "prompt-mismatch"],
   ["a foreground job", (w) => { w.core[0].foreground = { pid: 900, name: "vim", argv: ["vim"], cwd: "/synthetic" }; }, "foreground-job"],
   ["child processes", (w) => { w.children[101] = true; }, "child-processes"],
   ["pgrep unavailable", (w) => { w.children[101] = undefined; }, "children-unknown"],
@@ -294,7 +326,7 @@ test("a failed pass restarts every countdown, even inside 150 s", async () => {
 
 test("close clocks saved by the older label-gated policy never grant an instant close", async () => {
   const w = world();
-  w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  w.core[0].labels["herdr.idle.prompt"] = PROMPT;
   const api = fakeApi(w);
   await run(api, T0, T0 + 3 * TH); // report-only history
   // Rewrite the saved state as the previous version would have left it: an
@@ -303,7 +335,7 @@ test("close clocks saved by the older label-gated policy never grant an instant 
   st.armSig = "props:default";
   st.tabs.tA.closeFirst = st.tabs.tA.first;
   api.files.set(PATH, serializeState(st));
-  const r = await at(api, T0 + 3 * TH + SCAN_MS, { closeArmed: true, armSig: "props:default" });
+  const r = await at(api, T0 + 3 * TH + SCAN_MS, { ...armed, armSig: "props:default" });
   assert.equal(row(r, "tA").candidate, true);
   assert.equal(row(r, "tA").closeIdleMs, 0, "restarted from now");
   assert.deepEqual(api.calls.run, []);
@@ -326,11 +358,11 @@ test("another copy's live lease keeps this one passive; an expired one grants no
 
 test("fair choice: the longest countdown closes first, the next one on a later pass", async () => {
   const w = addShell(world());
-  w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  w.core[0].labels["herdr.idle.prompt"] = PROMPT;
   const api = fakeApi(w);
   // tA counts down from T0; tC only gets its evidence (and a restart) later.
   await at(api, T0, armed);
-  w.core[3].labels["herdr.disposable.prompt"] = PROMPT;
+  w.core[3].labels["herdr.idle.prompt"] = PROMPT;
   await run(api, T0 + MAX_GAP_MS, T0 + TH, armed);
   assert.deepEqual(closes(api), [["tab.close", { id: "tA" }]]);
   await run(api, T0 + TH + MAX_GAP_MS, T0 + TH + 2 * MAX_GAP_MS, armed);
@@ -338,7 +370,7 @@ test("fair choice: the longest countdown closes first, the next one on a later p
 });
 
 test("fair choice: a blocked tab with the longest countdown never stands in front of an eligible one", async () => {
-  const w = addShell(world(), { labels: { "herdr.disposable.prompt": PROMPT } });
+  const w = addShell(world(), { labels: { "herdr.idle.prompt": PROMPT } });
   w.children[101] = true; // tA: workload, and it sorts first by id
   const api = fakeApi(w);
   const r = await run(api, T0, T0 + TH, armed);
@@ -348,7 +380,7 @@ test("fair choice: a blocked tab with the longest countdown never stands in fron
 });
 
 test("fair choice: a real close always goes before a settle-instead, one action per pass", async () => {
-  const w = addShell(world(), { labels: { "herdr.disposable.prompt": PROMPT } });
+  const w = addShell(world(), { labels: { "herdr.idle.prompt": PROMPT } });
   const api = settling(w, fakeApi(w));
   // Both are due at T0 + TH: tA (unlabeled) may only be settled, tC closed.
   let r = await run(api, T0, T0 + TH, armed);
@@ -368,7 +400,7 @@ test("monitor proof: counts running countdowns and settle-instead rows, unlabele
   const w = world();
   const api = settling(w, fakeApi(w));
   for (let now = T0; now <= T0 + TH; now += MAX_GAP_MS) {
-    await pass(api, { owner: OWNER, path: PATH, proofPath: MON, clock: () => now, thresholdMs: TH, closeArmed: true, armSig: "a" });
+    await pass(api, { owner: OWNER, path: PATH, proofPath: MON, clock: () => now, thresholdMs: TH, closeArmed: true, scope: "unpinned", armSig: "a" });
   }
   const p = parseProof(api.files.get(MON));
   assert.equal(p.last.countdowns, 3, "every unpinned tab counts down");
@@ -455,7 +487,7 @@ test("settle-instead needs no prompt proof, reserves no close attempt, and never
 
 test("genuine close stays gated: a late prompt mismatch still aborts it after the reservation", async () => {
   const w = world();
-  w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  w.core[0].labels["herdr.idle.prompt"] = PROMPT;
   const api = fakeApi(w);
   await run(api, T0, T0 + TH - MAX_GAP_MS, armed);
   let n = 0;
@@ -466,4 +498,214 @@ test("genuine close stays gated: a late prompt mismatch still aborts it after th
   assert.equal(r.action.why, "screen-changed");
   assert.deepEqual(api.calls.run, []);
   assert.ok(Number.isFinite(parseState(api.files.get(PATH)).state.closeTried.tA), "the close attempt was spent");
+});
+
+// ---------- (1) explicit opt-out and legacy labels ----------
+
+for (const [name, mutate] of [
+  ["Core herdr.disposable=0", (w) => { w.core[0].labels["herdr.disposable"] = "0"; }],
+  ["Core herdr.disposable empty", (w) => { w.core[0].labels["herdr.disposable"] = ""; }],
+  ["App-only herdr.disposable=no", (w) => { w.terminals[0].labels["herdr.disposable"] = "no"; }],
+]) {
+  test(`opt-out (${name}): no countdown, no close, no settle-instead, even with prompt evidence`, async () => {
+    const w = world();
+    w.core[0].labels["herdr.idle.prompt"] = PROMPT;
+    mutate(w);
+    const api = settling(w, fakeApi(w));
+    const r = await run(api, T0, T0 + 3 * TH, armed);
+    assert.equal(row(r, "tA").closeExempt, "opted-out");
+    assert.equal(row(r, "tA").countdown, false);
+    assert.ok(row(r, "tA").closeBlockers.includes("opted-out"));
+    assert.equal(row(r, "tA").settleInstead, false);
+    assert.deepEqual(api.calls.run, []);
+  });
+}
+
+test("opt-out keeps manual settle and Auto-settle mode exactly as before", async () => {
+  const w = world();
+  w.core[0].labels["herdr.disposable"] = "0";
+  const api = settling(w, fakeApi(w));
+  await run(api, T0, T0 + TH, armed);
+  const r = await at(api, T0 + TH + MAX_GAP_MS, { request: { tabId: "tA" } });
+  assert.equal(r.action.ok, true, "a person may still settle it");
+  assert.equal(row(r, "tA").actionable, true, "an opt-out is not a protection");
+  const w2 = world();
+  w2.core[0].labels["herdr.disposable"] = "0";
+  const api2 = settling(w2, fakeApi(w2));
+  await run(api2, T0, T0 + TH, { autoSettle: true });
+  assert.ok(settles(api2).length >= 1, "Auto-settle mode is unaffected");
+});
+
+test("lifting an opt-out (or a pin) starts a full new countdown", async () => {
+  for (const [label, value] of [["herdr.disposable", "0"], ["herdr.pinned", ""]]) {
+    const w = world();
+    w.core[0].labels["herdr.idle.prompt"] = PROMPT;
+    w.core[0].labels[label] = value;
+    const api = fakeApi(w);
+    await run(api, T0, T0 + 2 * TH, armed);
+    delete w.core[0].labels[label];
+    let r = await at(api, T0 + 2 * TH + MAX_GAP_MS, armed);
+    assert.equal(row(r, "tA").closeExempt, null);
+    assert.equal(row(r, "tA").closeIdleMs, 0, `${label}: from zero`);
+    r = await run(api, T0 + 2 * TH + 2 * MAX_GAP_MS, T0 + 3 * TH, armed);
+    assert.deepEqual(closes(api), [], `${label}: nothing before a full threshold`);
+    await run(api, T0 + 3 * TH + MAX_GAP_MS, T0 + 3 * TH + 2 * MAX_GAP_MS, armed);
+    assert.deepEqual(closes(api), [["tab.close", { id: "tA" }]], `${label}: then closed`);
+  }
+});
+
+test("an opt-out arriving after the save stops a settle-instead (core-moved)", async () => {
+  const w = world();
+  const api = settling(w, fakeApi(w));
+  await run(api, T0, T0 + TH - MAX_GAP_MS, armed);
+  afterSave((x) => { x.core[0].labels["herdr.disposable"] = "0"; })(w, api);
+  const r = await at(api, T0 + TH, armed);
+  assert.equal(r.action.why, "core-moved");
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("a leftover legacy prompt without herdr.disposable is not evidence: never closed", async () => {
+  const w = world();
+  w.core[0].labels["herdr.disposable.prompt"] = PROMPT; // designation was removed
+  const api = settling(w, fakeApi(w));
+  const r = await run(api, T0, T0 + 2 * TH, armed);
+  assert.deepEqual(row(r, "tA").closeBlockers, ["input-unproven"]);
+  assert.deepEqual(closes(api), []);
+  assert.deepEqual(settles(api), [["tab.settle", { id: "tA" }]], "reversible only");
+  // Under the legacy arm it is simply out of scope, as before.
+  const w2 = world();
+  w2.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  const api2 = settling(w2, fakeApi(w2));
+  const r2 = await run(api2, T0, T0 + 2 * TH, { closeArmed: true });
+  assert.equal(row(r2, "tA").countdown, false);
+  assert.deepEqual(api2.calls.run, []);
+});
+
+test("the legacy pair (herdr.disposable=1 + its prompt) is still prompt evidence under unpinned", async () => {
+  const w = world();
+  w.core[0].labels["herdr.disposable"] = "1";
+  w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  const api = fakeApi(w);
+  const r = await run(api, T0, T0 + TH, armed);
+  assert.equal(r.action.verified, true);
+  assert.deepEqual(closes(api), [["tab.close", { id: "tA" }]]);
+});
+
+test("labels missing from hc get are already rejected by coreDetail: details-unavailable, no action", async () => {
+  const w = world();
+  delete w.core[0].labels;
+  const api = settling(w, fakeApi(w));
+  const r = await run(api, T0, T0 + 2 * TH, armed);
+  assert.ok(row(r, "tA").reviewOnly.includes("details-unavailable"));
+  assert.ok(row(r, "tA").closeBlockers.includes(row(r, "tA").reviewOnly[0]));
+  assert.equal(row(r, "tA").actionable, false);
+  assert.deepEqual(api.calls.run, []);
+});
+
+// ---------- (2) an inventory gap is already an idle-clock reset ----------
+
+test("a one-pass inventory gap restarts the countdown (review-only is fingerprinted); a full threshold follows", async () => {
+  const w = world();
+  w.core[0].labels["herdr.idle.prompt"] = PROMPT;
+  const api = fakeApi(w);
+  await run(api, T0, T0 + TH - 2 * MAX_GAP_MS, armed);
+  w.getFails.add("t9");
+  let r = await at(api, T0 + TH - MAX_GAP_MS, armed);
+  assert.equal(row(r, "tA").reset, "changed");
+  assert.ok(row(r, "tA").closeBlockers.includes("inventory-incomplete"));
+  w.getFails.delete("t9");
+  r = await at(api, T0 + TH, armed);
+  assert.equal(row(r, "tA").reset, "changed", "and again when it clears");
+  assert.equal(row(r, "tA").closeIdleMs, 0);
+  r = await run(api, T0 + TH + MAX_GAP_MS, T0 + 2 * TH - MAX_GAP_MS, armed);
+  assert.deepEqual(closes(api), []);
+  await at(api, T0 + 2 * TH, armed);
+  assert.deepEqual(closes(api), [["tab.close", { id: "tA" }]]);
+});
+
+// ---------- (4) a refused settle-instead can't monopolize the passes ----------
+
+test("a persistently refused settle-instead backs off, so another due tab gets its turn", async () => {
+  const w = addShell(world());
+  const api = settling(w, fakeApi(w));
+  const real = api.run;
+  api.run = async (name, args) => (name === "tab.settle" && args.id === "tA" ? { ok: false, error: "nope" } : real(name, args));
+  const memory = {};
+  await run(api, T0, T0 + TH, { ...armed, memory });
+  assert.deepEqual(api.calls.run, [], "the fake refusal is not recorded as a call");
+  let r = await at(api, T0 + TH + SCAN_MS, { ...armed, memory });
+  assert.equal(r.action.instead, "input-unproven");
+  assert.equal(r.action.tabId, "tC", "tA (refused at T0 + TH) waits; tC goes");
+  assert.deepEqual(settles(api), [["tab.settle", { id: "tC" }]]);
+});
+
+test("settle-instead backoff is bounded and exponential (2, 4, 8 … 64 scans)", async () => {
+  const w = world();
+  const api = settling(w, fakeApi(w));
+  let tries = 0;
+  const real = api.run;
+  api.run = async (name, args) => { if (name === "tab.settle") { tries++; return { ok: false, error: "nope" }; } return real(name, args); };
+  const memory = {};
+  await run(api, T0, T0 + TH - MAX_GAP_MS, { ...armed, memory });
+  await run(api, T0 + TH, T0 + TH + 40 * SCAN_MS, { ...armed, memory }, SCAN_MS);
+  assert.equal(tries, 5, "at 0, 2, 6, 14 and 30 scans");
+  assert.equal(memory.backoff.get("tA").n, 5);
+  await run(api, T0 + TH + 41 * SCAN_MS, T0 + TH + 300 * SCAN_MS, { ...armed, memory }, SCAN_MS);
+  assert.ok(memory.backoff.get("tA").n <= 6, "capped");
+  assert.ok(tries <= 10);
+});
+
+test("with the settle-instead backed off, Auto-settle mode can act on another tab", async () => {
+  const w = world();
+  const api = settling(w, fakeApi(w));
+  const real = api.run;
+  api.run = async (name, args) => (name === "tab.settle" && args.id === "tA" ? { ok: false, error: "nope" } : real(name, args));
+  const memory = {};
+  // Both due at T0 + TH: tA is the settle-instead (refused), tB (the agent)
+  // is actionable for Auto-settle and sorts after tA.
+  let r = await run(api, T0, T0 + TH, { ...armed, autoSettle: true, memory });
+  assert.equal(r.action.tabId, "tA");
+  r = await at(api, T0 + TH + SCAN_MS, { ...armed, autoSettle: true, memory });
+  assert.equal(r.action.tabId, "tB", "Auto-settle doesn't hand the turn back to the backed-off tab");
+  assert.deepEqual(settles(api), [["tab.settle", { id: "tB" }]]);
+});
+
+// ---------- (5) close clocks across the upgrade ----------
+
+test("migration: a legacy arm's saved clocks carry over unchanged; the interim tagged ones restart", async () => {
+  const w = world();
+  w.core[0].labels["herdr.disposable"] = "1";
+  w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  const api = fakeApi(w);
+  await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true, armSig: "props:default" });
+  const st = parseState(api.files.get(PATH)).state;
+  assert.equal(st.armSig, "props:default", "the legacy arm stores the bare signature, as the old release did");
+  const r = await at(api, T0 + TH, { closeArmed: true, armSig: "props:default" });
+  assert.equal(r.action.verified, true, "no restart for an unchanged legacy arm");
+  // State left by the interim build (`cd2|<arm>`) is another arm for both scopes.
+  const w2 = world();
+  w2.core[0].labels["herdr.idle.prompt"] = PROMPT;
+  const api2 = fakeApi(w2);
+  await run(api2, T0, T0 + TH - MAX_GAP_MS, { ...armed, armSig: "props:default" });
+  const st2 = parseState(api2.files.get(PATH)).state;
+  st2.armSig = "cd2|props:default";
+  api2.files.set(PATH, serializeState(st2));
+  const r2 = await at(api2, T0 + TH, { ...armed, armSig: "props:default" });
+  assert.equal(row(r2, "tA").closeIdleMs, 0);
+  assert.deepEqual(api2.calls.run, []);
+});
+
+test("a child that comes and goes during an unpinned countdown restarts it (probes gate the close clock)", async () => {
+  const w = world();
+  w.core[0].labels["herdr.idle.prompt"] = PROMPT;
+  const api = fakeApi(w);
+  await run(api, T0, T0 + TH - 2 * MAX_GAP_MS, armed);
+  w.children[101] = true;
+  let r = await at(api, T0 + TH - MAX_GAP_MS, armed);
+  assert.equal(row(r, "tA").closeIdleMs, 0);
+  assert.equal(row(r, "tA").idleMs, TH - MAX_GAP_MS, "the idle clock itself is untouched");
+  w.children[101] = false;
+  r = await at(api, T0 + TH, armed);
+  assert.equal(row(r, "tA").closeIdleMs, 0);
+  assert.deepEqual(closes(api), []);
 });

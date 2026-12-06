@@ -45,9 +45,13 @@ export default class TabSteward extends View {
     this.allowClose = !this.canary && props.allowClose === true;
     // props.monitor === true: an active install keeps the same health proof.
     this.monitor = !this.canary && props.monitor === true;
-    // Declarative opt-in: BOTH allowClose and autoClose exactly true. props.armId
-    // names this arm, so a new one never inherits an older arm's observed time.
-    this.declaredClose = this.allowClose && props.autoClose === true;
+    // Declarative opt-in: allowClose exactly true AND autoClose exactly true
+    // (the legacy arm: only terminals labelled herdr.disposable=1, unchanged by
+    // an upgrade) or exactly "unpinned" (every unpinned tab counts down, no
+    // labels). props.armId names this arm, so a new one never inherits an
+    // older arm's observed time.
+    const declared = props.autoClose === true ? "labeled" : props.autoClose === "unpinned" ? "unpinned" : null;
+    this.declaredClose = this.allowClose && declared !== null;
     this.armId = typeof props.armId === "string" && props.armId !== "" ? props.armId : null;
     this.owner = `copy-${Math.random().toString(36).slice(2)}`;
     this.result = null;
@@ -59,10 +63,14 @@ export default class TabSteward extends View {
     this.mode = this.canary ? "report" : MODES.includes(saved) ? saved : "report";
     // The layout's declarative arm wins at init; the two-click control still
     // arms (and disarms, until this panel reloads) an install without it.
+    // Hand arms stored by older versions ("armed", "armed:<token>") stay
+    // legacy labeled-only; only a new confirm ("unpinned:<token>") widens.
     const stored = localStorage.getItem(CLOSE_KEY);
-    const storedArmed = stored === "armed" || (typeof stored === "string" && stored.startsWith("armed:"));
-    this.closeArmed = this.declaredClose || (this.allowClose && storedArmed);
+    const storedLegacy = stored === "armed" || (typeof stored === "string" && stored.startsWith("armed:"));
+    const storedWide = typeof stored === "string" && stored.startsWith("unpinned:");
+    this.closeArmed = this.declaredClose || (this.allowClose && (storedLegacy || storedWide));
     this.armSig = !this.closeArmed ? null : this.declaredClose ? `props:${this.armId ?? "default"}` : stored;
+    this.closeScope = this.declaredClose ? declared : storedWide ? "unpinned" : "labeled";
     this.checkMode = checking();
     if (this.checkMode) return; // herdr-app check: no scans, no file writes.
     this.path = `${appHome()}/${this.canary ? CANARY_STATE_FILE : STATE_FILE}`;
@@ -81,6 +89,7 @@ export default class TabSteward extends View {
     // makes a new arm, which must not spend the old arm's observed time.
     const armSig = this.armSig;
     const armed = this.closeArmed;
+    const scope = this.closeScope;
     if (request) { this.note = "Settling: rechecking…"; cx.notify(); }
     cx.spawn(async (cx) => {
       try {
@@ -88,7 +97,7 @@ export default class TabSteward extends View {
           owner: this.owner, path: this.path, clock: () => Date.now(), thresholdMs: this.threshold,
           canary: this.canary, proofPath: this.proofPath,
           request, autoSettle: !request && this.mode === "auto", closeArmed: !request && armed,
-          armSig, armed, memory: this.memory,
+          armSig, scope, armed, memory: this.memory,
           // Read again right before the command: switching modes mid-pass stops
           // it, and so does any change of arm since this pass started.
           allowed: (kind) => !this.canary && (kind === "close"
@@ -132,7 +141,8 @@ export default class TabSteward extends View {
       const unproven = r.closeBlockers.length === 1 && r.closeBlockers[0] === "input-unproven";
       const then = !r.closeBlockers.length ? "close"
         : unproven && !r.settled ? "settle (input-unproven)" : `keep (${r.closeBlockers[0]})`;
-      if (r.closeExempt) close = ` · exempt: ${r.closeExempt}`;
+      if (r.closeExempt === "not-designated") close = ""; // legacy arm: not in scope at all
+      else if (r.closeExempt) close = ` · exempt: ${r.closeExempt}`;
       else if (!r.countdown) close = "";
       else if (r.closeIdleMs < this.threshold) close = ` · countdown ${hours(this.threshold - r.closeIdleMs)}, then ${then}`;
       else close = r.closeEligible ? " · auto-close next" : r.settleInstead ? " · settle next (input-unproven)" : ` · ${then}`;
@@ -153,7 +163,8 @@ export default class TabSteward extends View {
   closeControl(t) {
     if (!this.allowClose) return null;
     if (this.closeArmed) {
-      const label = this.declaredClose ? "Auto-close armed (layout) · disarm" : "Auto-close armed · disarm";
+      const wide = this.closeScope === "unpinned" ? ", unpinned" : "";
+      const label = this.declaredClose ? `Auto-close armed (layout${wide}) · disarm` : `Auto-close armed${wide ? " (unpinned)" : ""} · disarm`;
       return this.button("close-disarm", label, t, (_e, cx) => {
         // Takes effect before the next command: allowed() is read right before it.
         this.closeArmed = false;
@@ -163,12 +174,14 @@ export default class TabSteward extends View {
       }, true);
     }
     if (this.arming > Date.now()) {
-      return this.button("close-arm-confirm", "Confirm: auto-close idle unpinned tabs", t, (_e, cx) => {
+      const say = "Confirm: every unpinned tab counts down, no labels needed; a shell is closed only with an exact prompt label (drafts can't be seen), otherwise settled";
+      return this.button("close-arm-confirm", say, t, (_e, cx) => {
         this.arming = 0;
         this.closeArmed = true;
+        this.closeScope = "unpinned";
         // A fresh token: re-arming starts the close clocks over, even if no
         // pass was observed while it was off.
-        this.armSig = `armed:${Math.random().toString(36).slice(2)}`;
+        this.armSig = `unpinned:${Math.random().toString(36).slice(2)}`;
         localStorage.setItem(CLOSE_KEY, this.armSig);
         cx.notify();
       }, true);
@@ -211,7 +224,9 @@ export default class TabSteward extends View {
       .when(this.closeArmed && this.mode === "report", (el) => el.child(div().text_color(t.blocked).text_size(11)
         .child("Auto-close is armed and stays armed in Report-only: it is a separate switch, not a mode.")))
       .when(this.closeArmed, (el) => el.child(div().text_color(t.dim).text_size(11)
-        .child("Every unpinned tab counts down. Herdr can't show whether a shell holds a draft, so a shell without an exact prompt label is settled, not closed.")))
+        .child(this.closeScope === "unpinned"
+          ? "Every unpinned tab counts down. Herdr can't show whether a shell holds a draft, so a shell without an exact prompt label is settled, not closed."
+          : "Legacy arm: only terminals labelled herdr.disposable=1 count down. Set autoClose: \"unpinned\" to include every unpinned tab.")))
       .when(this.canary, (el) => el.child(div().text_color(t.dim).text_size(11)
         .child(`Canary: never acts. Proof: ${CANARY_PROOF_FILE}`)))
       .when(this.monitor, (el) => el.child(div().text_color(t.dim).text_size(11)

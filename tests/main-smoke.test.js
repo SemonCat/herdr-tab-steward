@@ -221,7 +221,8 @@ test("the two-click arm issues a fresh arm token; disarming clears it", async ()
   click(v.render(fakeCx([])), "close-arm-confirm")(null, fakeCx([]));
   assert.equal(v.closeArmed, true);
   const first = v.armSig;
-  assert.match(first, /^armed:/);
+  assert.match(first, /^unpinned:/, "a new hand arm is the wider, labelless scope");
+  assert.equal(v.closeScope, "unpinned");
   assert.equal(localStorage.getItem("tab-steward.autoclose"), first);
   // Disarm, then arm again: a different token, so the close clocks restart.
   click(v.render(fakeCx([])), "close-disarm")(null, fakeCx([]));
@@ -286,7 +287,7 @@ test("check mode is unchanged when props arrive from the host", async () => {
 
 test("armed panel lists every counting tab with its countdown and the exception it will meet", async () => {
   localStorage.m.clear();
-  const v = await fresh({ allowClose: true, autoClose: true, idleHours: 10 });
+  const v = await fresh({ allowClose: true, autoClose: "unpinned", idleHours: 10 });
   const H = 3600e3;
   const base = { spaceName: "s", protections: [], reviewOnly: [], kind: "shell", settled: false, closeExempt: null };
   v.result = { rows: [
@@ -308,4 +309,36 @@ test("armed panel lists every counting tab with its countdown and the exception 
   assert.match(all, /shell · may settle/);
   assert.ok(!/review only · shell/.test(all));
   assert.match(all, /Herdr can't show whether a shell holds a draft/);
+});
+
+test("layout contract: autoClose true stays the legacy labelled-only arm; only \"unpinned\" widens", async () => {
+  localStorage.m.clear();
+  const legacy = await fresh({ allowClose: true, autoClose: true });
+  assert.equal(legacy.closeScope, "labeled");
+  assert.equal(legacy.armSig, "props:default", "same arm signature as before: an upgrade keeps its clocks");
+  let all = texts(legacy.render(fakeCx([]))).join("|");
+  assert.match(all, /Auto-close armed \(layout\) · disarm/);
+  assert.match(all, /Legacy arm: only terminals labelled herdr\.disposable=1/);
+  const wide = await fresh({ allowClose: true, autoClose: "unpinned", armId: "r2" });
+  assert.equal(wide.closeScope, "unpinned");
+  assert.equal(wide.closeArmed, true);
+  all = texts(wide.render(fakeCx([]))).join("|");
+  assert.match(all, /Auto-close armed \(layout, unpinned\)/);
+  assert.match(all, /Every unpinned tab counts down/);
+  for (const v of ["Unpinned", "all", 1, false]) {
+    assert.equal((await fresh({ allowClose: true, autoClose: v })).closeArmed, false, `autoClose ${v} arms nothing`);
+  }
+  assert.equal((await fresh({ autoClose: "unpinned" })).closeArmed, false, "still needs allowClose");
+  // Hand arms stored by an older version stay legacy; a new confirm widens.
+  localStorage.setItem("tab-steward.autoclose", "armed:old");
+  assert.equal((await fresh({ allowClose: true })).closeScope, "labeled");
+  localStorage.setItem("tab-steward.autoclose", "armed");
+  assert.equal((await fresh({ allowClose: true })).closeScope, "labeled");
+  localStorage.m.clear();
+  const v = await fresh({ allowClose: true });
+  v.arming = Date.now() + 10000;
+  all = texts(v.render(fakeCx([]))).join("|");
+  assert.match(all, /every unpinned tab counts down, no labels needed/);
+  assert.match(all, /drafts can't be seen/);
+  assert.match(all, /otherwise settled/);
 });

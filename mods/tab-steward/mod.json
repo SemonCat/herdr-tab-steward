@@ -1,6 +1,6 @@
 {
   "title": "Tab Steward",
-  "description": "Lists tabs idle for a configurable observed time (default one week). Report-only by default; opt in to settling idle tabs, or arm auto-close, under which every unpinned tab counts down and is closed only when fresh rechecks can prove it safe (otherwise settled or kept, with the reason shown).",
+  "description": "Lists tabs idle for a configurable observed time (default one week). Report-only by default; opt in to settling idle tabs, or arm auto-close: autoClose \"unpinned\" lets every unpinned tab count down and closes one only when fresh rechecks prove it safe (otherwise it is settled or kept, with the reason shown); the legacy autoClose true closes only terminals labelled herdr.disposable=1.",
   "place": "right",
   "size": 300
 }

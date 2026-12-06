@@ -8,7 +8,7 @@ report-only by default.
 You can opt in to two kinds of action:
 
 - **Settle** idle tabs, by hand or automatically. Settling hides a tab and keeps it running.
-- **Auto-close** idle tabs. Once armed, **every unpinned tab is disposable by default** and counts down; no per-terminal label is needed. When the countdown runs out, a tab is closed only if fresh rechecks prove it safe. Otherwise it is settled instead, or kept, and the panel shows why. Arming is a separate opt-in for the whole app, never part of the mode cycle.
+- **Auto-close** idle tabs. With the `unpinned` arm, **every unpinned tab is disposable by default** and counts down; no per-terminal label is needed. When the countdown runs out, a tab is closed only if fresh rechecks prove it safe. Otherwise it is settled instead, or kept, and the panel shows why. Arming is a separate opt-in for the whole app, never part of the mode cycle. The older `autoClose: true` arm keeps its labelled-only behaviour (see below).
 
 ![Tab Steward](preview.png)
 
@@ -28,7 +28,7 @@ The panel docks on the right (300 px). The mod **runs programs**, all read-only:
 
 - `hc ls --json` and `hc get <address> --json` for every terminal (4 at a time)
 - `hc read <address> --lines 40` for every pane terminal (at most 96 per pass)
-- `pgrep -P <pid>` for each local pane whose root is a plain shell in its own foreground (at most 96 per pass), with its output discarded
+- `pgrep -P <pid>`, with its output discarded: for terminals labelled `herdr.disposable=1` on every pass, as before; and, only while an `unpinned` arm is active, also for each local pane whose root is a plain shell in its own foreground (at most 96 per pass)
 
 It writes only its own state files under `mods/tab-steward/`. It makes no
 network calls.
@@ -42,7 +42,7 @@ optional.
 |---|---|---|
 | `idleHours` | `168` | The observed-idle threshold. Clamped to 1–720. Anything that isn't a finite number means 168. |
 | `allowClose` | `false` | Must be exactly `true` before auto-close can be armed at all. |
-| `autoClose` | `false` | Exactly `true` **and** `allowClose: true`: arms auto-close from the layout, with no clicking. Either one alone does nothing. |
+| `autoClose` | `false` | With `allowClose: true`, arms auto-close from the layout, with no clicking. Exactly `"unpinned"`: every unpinned tab counts down, no labels (the current default-disposable behaviour). Exactly `true`: the **legacy** arm, unchanged by upgrades: only terminals labelled `herdr.disposable=1` count down. Anything else, or either prop alone, does nothing. |
 | `armId` | *(none)* | Names this arm. Changing it starts the close clocks over, so a new rollout never inherits an older arm's observed time. |
 | `monitor` | `false` | Exactly `true`: an active install also keeps a health proof file (see below). |
 | `canary` | `false` | Exactly `true`: a forced report-only install (see below). Overrides everything else. |
@@ -68,8 +68,9 @@ closes anything.
 **Auto-close** is separate, and never a step in that cycle. It can be armed
 two ways, both needing `allowClose: true`:
 
-- **From the layout:** `allowClose: true, autoClose: true`. Both must be exactly `true`. The panel then starts armed and shows "Auto-close armed (layout) · disarm".
-- **By hand:** click "Auto-close: off", then "Confirm: auto-close idle unpinned tabs" within 20 s.
+- **From the layout:** `allowClose: true, autoClose: "unpinned"`. The panel starts armed and shows "Auto-close armed (layout, unpinned) · disarm".
+- **By hand:** click "Auto-close: off", then confirm within 20 s. The confirm button spells out what you get: "every unpinned tab counts down, no labels needed; a shell is closed only with an exact prompt label (drafts can't be seen), otherwise settled". A new hand arm is always `unpinned`.
+- **Legacy:** `allowClose: true, autoClose: true` (exactly `true`), and hand arms stored by earlier versions, keep the old **labelled-only** behaviour. Only terminals with Core `herdr.disposable=1` count down, the countdown runs only while every close gate holds, a matching declared prompt is required to close, and there is no settle-instead. The panel says "Legacy arm: only terminals labelled herdr.disposable=1 count down". An installed layout is never widened by an upgrade; switch to `"unpinned"` to widen it.
 
 One click disarms either; a layout arm comes back when the panel reloads.
 Each pass takes at most one action in total. The order is: a close (the
@@ -78,6 +79,14 @@ armed settle-instead for an unlabeled shell (same order), then an
 auto-settle. A tab that is blocked never stands in front of one that isn't.
 A settle-instead is authorized by the arm, not by the mode, so it also
 happens in Report-only.
+
+**Settle-instead backs off.** Each copy remembers, in memory only, every
+settle-instead it chose. That tab is then skipped for 2, 4, 8 … up to 64
+scan intervals after successive attempts, by both settle-instead and
+Auto-settle. So a tab whose settle keeps being refused can't take every pass
+from the other tabs. The memory is dropped once the tab stops being a
+settle-instead (settled, reset or gone) and on reload. Closes don't use this
+backoff: they keep their durable one-attempt reservation.
 
 **Auto-close is a switch, not a mode.** An armed auto-close keeps running
 while the mode button still says Report-only — that mode governs settling.
@@ -96,20 +105,34 @@ want to be sure no earlier armed time carries over.
 
 ## Auto-close: every unpinned tab counts down
 
-Auto-close is **default-disposable**. While it is armed, every tab's close
-countdown runs, with no labels and no setup, unless the tab is **exempt**:
+The rest of this section describes the `unpinned` arm. Under it, auto-close
+is **default-disposable**: every tab's close countdown runs, with no labels
+and no setup, unless the tab is **exempt**. While a tab is exempt it has no
+countdown at all. When the exemption lifts, a full new countdown starts from
+zero:
 
 - **pinned:** a `herdr.pinned` label (even empty) in the App or in Core, or `agents().pinned`
+- **the space's last tab, or its last unsettled tab:** a sibling appearing or being unsettled lifts this, and the tab then needs a full threshold. The protection is also part of the idle fingerprint, so the idle clock restarts too.
+- **opted out:** a `herdr.disposable` label present, in Core or the App, with any value other than `1` (`0`, `no`, empty…). This keeps auto-close *and* its settle-instead away from the tab. It is not a protection, so settling the tab by hand, and Auto-settle mode, work as before.
 - **already attempted:** this tab id has had its one close attempt (see below)
 
 The countdown is the armed part of the idle clock. It starts when you arm,
 so arming never spends earlier history. It restarts whenever the tab's idle
 clock restarts: focus, being shown, any status, any observable change, an
 unreadable screen, a gap over 150 s, or a failed pass. It also restarts when
-you disarm, re-arm, change `armId`, or narrow `idleHours`. Clocks saved by
-an earlier version of this mod (which only counted labelled shells) are
-treated as belonging to another arm, so an upgrade restarts them and never
-inherits time.
+you disarm, re-arm, change `armId`, or narrow `idleHours`. It also restarts
+when `pgrep` gives a different answer for the root (children appear, go, or
+can't be checked). Those extra probes gate the close clock only and aren't
+fingerprinted, so arming or disarming never restarts an idle clock.
+
+**One-time close-clock migration.** A legacy arm (`autoClose: true` or an
+old stored hand arm) saves its clocks under the same bare arm signature as
+the previous release, so upgrading keeps them exactly. `unpinned` clocks are
+saved as `cd2|unpinned|<arm>`, so switching an install to
+`autoClose: "unpinned"` starts every close clock from zero, once. State
+written by the interim unreleased builds of this change (`cd2|<arm>`)
+matches neither and also restarts once. No migration ever grants time; the
+idle clocks are untouched.
 
 Armed, the panel lists every counting tab, candidate or not, with
 "countdown 3h 10m, then close", "…then settle (input-unproven)" or "…then
@@ -122,7 +145,7 @@ A tab whose countdown has reached the threshold is still closed only when
 **every** one of these holds. Each failure is shown as the row's reason:
 
 1. It is an idle candidate under the normal rules below.
-2. **Not exempt and not protected:** not pinned, not the space's last tab or last unsettled tab (the count uses the full roster, settled tabs included), not focused or shown.
+2. **Not exempt and not protected:** not pinned, not opted out, not the space's last tab or last unsettled tab (the count uses the full roster, settled tabs included), not focused or shown.
 3. **Local, verifiable topology:** a single terminal pane, no mod panes, no other terminals labelled for the tab, no sub-agent descendants, no unknown parents, and complete `hc get` details for every terminal on the machine. Remote tabs are listed with their countdown and the reason `remote`, and are never closed or settled by auto-close: `hc ls` is local, so a remote inventory can't be verified.
 4. **No workload:** the root never reported an agent status (`agent`), has no parent terminal, *is* the foreground process (`foreground-job`), is a known interactive shell whose `argv[0]` agrees with it exactly (`not-a-plain-shell`), and `pgrep -P <root pid>` exits 1 (`child-processes`; a timeout or error is `children-unknown`).
 5. **Proof of no draft.** See the next section. Without proof the reason is `input-unproven`. With a declared prompt that doesn't match the screen, it is `prompt-mismatch`.
@@ -149,17 +172,22 @@ What that means for an ordinary, unlabeled local shell:
 closable, declare its exact idle prompt line as a Core label:
 
 ```sh
-hc label t7 'herdr.disposable.prompt=you@host:~$'
+hc label t7 'herdr.idle.prompt=you@host:~$'
 ```
 
 It is evidence, not eligibility. The tab counts down with or without it.
 With it, the final gate compares the last non-blank screen line (trailing
-spaces ignored) with the declared text exactly. Adding, changing or removing
-the label restarts the countdown, so evidence never buys time. App-only
-labels don't count. A prompt with a clock or other changing text never
-matches, which is safe. A multi-line prompt is declared by its last line.
-The old `herdr.disposable=1` label is no longer read: it is neither needed
-nor meaningful.
+spaces ignored) with the declared text exactly. Adding or removing the
+evidence restarts the countdown, so it never buys time. App-only labels
+don't count. A prompt with a clock or other changing text never matches,
+which is safe. A multi-line prompt is declared by its last line.
+
+The legacy pair `herdr.disposable=1` + `herdr.disposable.prompt=…` still
+counts as evidence. A leftover `herdr.disposable.prompt` whose
+`herdr.disposable` was removed does **not**: that terminal is never promoted
+to a close. Under `unpinned` it is at most settled; under a legacy arm it is
+out of scope, as before. If both labels are present, `herdr.idle.prompt`
+wins.
 
 ### Fresh proof before acting
 
@@ -230,7 +258,7 @@ The clock restarts when any of these happens:
 - something observable changes:
   - an agent's `seq`/`since`, or a terminal's `status_ms`/`turn`
   - pane layout, terminals, creation times, pid or foreground process
-  - pins, descendants, children (for plain shell roots) or the prompt match (for terminals with a declared prompt)
+  - pins, descendants, children (for designated roots) or the prompt match (for designated terminals and terminals with prompt evidence)
   - the opaque fingerprint of each pane terminal's screen plus its last 40 history lines, agents included
 - a screen can't be read, or details are inconsistent
 - the gap between saved samples exceeds **150 s**, or the state file is malformed
@@ -324,7 +352,10 @@ The tests run against a synthetic Herdr (bare `hc ls`, rich `hc get`, fake
 - stale timestamps, gaps and failed passes
 - pins (App and Core), descendants, last and last-visible tabs
 - unlabeled ordinary tabs starting and progressing their countdown, and settled (never closed) when it runs out
-- exemptions (App, Core and agent pins), last and last-visible tabs, the focused tab, remote tabs
+- exemptions (App, Core and agent pins), last and last-visible tabs (a full threshold after a sibling appears), opt-outs, the focused tab, remote tabs
+- the legacy `autoClose: true` arm staying labelled-only and keeping its clocks; `"unpinned"` widening only when set
+- settle-instead backoff, and Auto-settle not handing the turn back
+- no child polling or fingerprint change for unarmed and legacy installs
 - known drafts, foreground jobs, children, unknown topology and missing evidence: neither close nor settle
 - countdown resets on an unreadable screen, a gap, a failed pass, a lease takeover, and clocks saved by the older policy
 - fair choice: longest countdown first, a blocked tab never in front, a close before a settle-instead

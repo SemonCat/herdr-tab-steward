@@ -13,9 +13,11 @@ const OWNER = "copy-test";
 const TH = HOUR;
 const PROMPT = "user@box:~$";
 
-// tA's plain shell gets the optional input evidence: its exact declared prompt.
-// No other label is involved; every tab is disposable by default.
+// Legacy ("labeled") scope, the default for pass() and for `autoClose: true`:
+// tA becomes a designated disposable plain shell with an exact declared prompt.
+// Unlabeled default-disposable tabs: tests/default-disposable.test.js.
 function designate(w) {
+  w.core[0].labels["herdr.disposable"] = "1";
   w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
   return w;
 }
@@ -129,6 +131,10 @@ test("state and logs hold no prompt, screen text, labels or names", async () => 
 // ---------- static gates (each must block) ----------
 
 const gates = [
+  ["no designation", (w) => { delete w.core[0].labels["herdr.disposable"]; }, "not-designated"],
+  ["designation only in App labels", (w) => { delete w.core[0].labels["herdr.disposable"]; w.terminals[0].labels["herdr.disposable"] = "1"; }, "not-designated"],
+  ["designation value is not exactly 1 (an opt-out)", (w) => { w.core[0].labels["herdr.disposable"] = "true"; }, "opted-out"],
+  ["designation value with spaces (an opt-out)", (w) => { w.core[0].labels["herdr.disposable"] = " 1"; }, "opted-out"],
   ["no declared prompt (input state unknown)", (w) => { delete w.core[0].labels["herdr.disposable.prompt"]; }, "input-unproven"],
   ["the declared prompt only in App labels", (w) => { delete w.core[0].labels["herdr.disposable.prompt"]; w.terminals[0].labels["herdr.disposable.prompt"] = PROMPT; }, "input-unproven"],
   ["a visible draft", (w) => { w.screens.t1 += "rm -rf build"; }, "prompt-mismatch"],
@@ -155,8 +161,8 @@ for (const [name, mutate, why] of gates) {
   });
 }
 
-test("close gate: an agent tab, even with a declared prompt, is never closed", async () => {
-  const { api, r } = await armedUntil((w) => { w.core[1].labels["herdr.disposable.prompt"] = "x"; w.screens.t2 = "x"; });
+test("close gate: an agent tab, even if labelled disposable, is never closed", async () => {
+  const { api, r } = await armedUntil((w) => { w.core[1].labels["herdr.disposable"] = "1"; w.core[1].labels["herdr.disposable.prompt"] = "x"; w.screens.t2 = "x"; });
   assert.ok(row(r, "tB").closeBlockers.includes("agent"));
   assert.ok(closes(api).every((c) => c[1].id !== "tB"));
 });
@@ -171,7 +177,7 @@ test("close gate: remote tabs stay report-only", async () => {
     ] });
     w.panes.push({ pane: "box/p2", tab: "box/tR2", terminal: "box/t2" }, { pane: "box/p1", tab: "box/tR", terminal: "box/t1" });
     w.terminals.push({ address: "box/t2", labels: { "herdr.tab": "tR2" }, state: "live" }, { address: "box/t1", labels: { "herdr.tab": "tR" }, state: "live" });
-    w.core.push(rich("box/t2", 502, "bash", { "herdr.tab": "tR2", "herdr.disposable.prompt": "$" }));
+    w.core.push(rich("box/t2", 502, "bash", { "herdr.tab": "tR2", "herdr.disposable": "1", "herdr.disposable.prompt": "$" }));
     w.core.push(rich("box/t1", 501, "bash", { "herdr.tab": "tR" }));
     w.screens["box/t2"] = "$";
     w.screens["box/t1"] = "$";

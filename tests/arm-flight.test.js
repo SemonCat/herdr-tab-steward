@@ -115,3 +115,14 @@ test("Report-only does not hold back a separate armed auto-close, and the panel 
   const texts = (el, out = []) => { out.push(...el.texts); for (const k of el.kids) texts(k, out); return out; };
   assert.match(texts(v.render(fakeCx())).join("|"), /armed and stays armed in Report-only/);
 });
+
+test("each pass carries its arm's close scope: legacy for autoClose true, unpinned only when asked", async () => {
+  localStorage.m.clear();
+  await view({ allowClose: true, autoClose: true });
+  assert.equal(globalThis.__pass.scope, "labeled");
+  await view({ allowClose: true, autoClose: "unpinned" });
+  assert.equal(globalThis.__pass.scope, "unpinned");
+  localStorage.setItem("tab-steward.autoclose", "armed:old-token");
+  await view({ allowClose: true });
+  assert.equal(globalThis.__pass.scope, "labeled", "an old stored hand arm is not widened by the upgrade");
+});
