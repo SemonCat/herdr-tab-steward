@@ -40,9 +40,11 @@ export default class TabSteward extends View {
     const name = h.machine ?? "this machine";
     const s = h.status;
     const c = s?.counts;
+    const a = s?.accruing;
+    const due = a && a.count ? ` · ${a.count} clock${a.count === 1 ? "" : "s"} accruing, nearest due in ${hours(a.nearest_ms)}` : "";
     const text = !s ? `${name}: no observer (${h.stale})`
       : h.stale ? `${name}: ${h.stale} · read-only`
-      : `${name}: ${c.live} live · ${c.candidates} idle ≥ ${Math.round(s.threshold_ms / HOUR)}h · ${s.archive.total} finished archived (${s.archive.incomplete} partial)`;
+      : `${name}: ${c.live} live · ${c.candidates} idle ≥ ${Math.round(s.threshold_ms / HOUR)}h · ${s.archive.total} finished archived (${s.archive.incomplete} partial)${due}`;
     return div().text_color(h.stale ? t.blocked : t.muted).text_size(11).child(text);
   }
 

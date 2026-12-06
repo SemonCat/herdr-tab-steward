@@ -151,3 +151,13 @@ test("staleness bounds", () => {
   assert.equal(s(200_000), "stale");
   assert.equal(s(-120_000), "stale");
 });
+
+test("accruing clocks under the threshold are shown, never acted on", async () => {
+  const { w, api, calls } = world();
+  w.status.local.candidates = [];
+  w.status.local.accruing = { count: 3, max_elapsed_ms: 60 * 3600_000, nearest_ms: 108 * 3600_000 };
+  const r = await scan(api, { memory: { backoff: new Map() } });
+  assert.equal(r.action, null);
+  assert.deepEqual(r.hosts[0].status.accruing, w.status.local.accruing);
+  assert.equal(runs(calls).length, 0);
+});

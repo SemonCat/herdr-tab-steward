@@ -312,3 +312,57 @@ test("the status file carries ids and numbers, never names, paths or text", asyn
     }
   } finally { sb.cleanup(); }
 });
+
+test("proof: counts passes and gaps durably across restart; failures don't advance the last success", async () => {
+  const sb = sandbox({
+    terminals: [shell("t1", 101), shell("t2", 102, { labels: { "herdr.pinned": "" } }), shell("t3", 103)],
+    docs: { "herdr-app": appDoc([{ id: "s", tabs: [{ id: "a", terminals: ["t1"] }, { id: "b", terminals: ["t2"] }, { id: "c", terminals: ["t3", "t1"] }] }]) },
+  });
+  try {
+    const clock = { now: T0 };
+    let st = await runFor(config(sb, clock), clock, 3); // 4 passes, one minute apart
+    assert.deepEqual(st.proof, { first_ok_ms: T0, last_ok_ms: T0 + 3 * MIN, ok_passes: 4, failed_passes: 0, gaps: 0, max_ok_gap_ms: MIN });
+
+    // Under the threshold: accruing is reported, nothing is a candidate or actionable.
+    // t1 sits in two tabs and t3 shares a tab; t2 is pinned: none of them accrues.
+    assert.deepEqual(st.accruing, { count: 0, max_elapsed_ms: null, nearest_ms: null });
+    sb.update((w) => { w.docs["herdr-app"] = appDoc([{ id: "s", tabs: [{ id: "a", terminals: ["t1"] }, { id: "b", terminals: ["t2"] }, { id: "c", terminals: ["t3"] }] }]); });
+    clock.now += MIN;
+    st = await runFor(config(sb, clock), clock, 4); // now t1 and t3 qualify; their clocks have run since T0
+    assert.deepEqual(st.accruing, { count: 2, max_elapsed_ms: 8 * MIN, nearest_ms: 2 * MIN });
+    assert.deepEqual(st.candidates, []);
+    assert.equal(st.counts.settleable, 0);
+
+    // "Restart": a new config, same state dir, within the allowed gap.
+    clock.now += 2 * MIN;
+    st = await pass(config(sb, clock));
+    assert.equal(st.proof.ok_passes, 10);
+    assert.equal(st.proof.first_ok_ms, T0);
+    assert.equal(st.proof.gaps, 0);
+    assert.equal(st.proof.max_ok_gap_ms, 2 * MIN);
+    assert.equal(st.accruing.max_elapsed_ms, 10 * MIN, "accrual carried across the restart");
+    assert.equal(st.accruing.nearest_ms, 0);
+    assert.equal(st.counts.settleable, 2, "settle-eligible only once the threshold is reached");
+    assert.equal(st.candidates.find((c) => c.terminal === "t2").settle, false, "the pinned one is listed, never eligible");
+
+    // A failed pass counts as failed and leaves the last success alone.
+    const lastOk = st.proof.last_ok_ms;
+    sb.update((w) => { w.mode = "garbage"; });
+    clock.now += MIN;
+    st = await pass(config(sb, clock));
+    assert.equal(st.ok, false);
+    assert.equal(st.accruing, null);
+    assert.equal(st.proof.failed_passes, 1);
+    assert.equal(st.proof.last_ok_ms, lastOk);
+
+    // The next success after 10 minutes is one gap, measured from the last success.
+    sb.update((w) => { delete w.mode; });
+    clock.now += 10 * MIN;
+    st = await pass(config(sb, clock));
+    assert.equal(st.proof.gaps, 1);
+    assert.equal(st.proof.max_ok_gap_ms, 11 * MIN);
+    assert.equal(st.proof.ok_passes, 11);
+    assert.equal(st.accruing.max_elapsed_ms, 0, "the gap restarted every clock");
+    assert.ok(!methods(sb).includes("terminal.rm") && !methods(sb).includes("terminal.kill"));
+  } finally { sb.cleanup(); }
+});

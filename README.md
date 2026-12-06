@@ -119,9 +119,29 @@ on any host). It holds:
 |---|---|
 | `lease.json` | The single owner: token, pid, host, expiry (3 intervals, at least 150 s). It can be taken over once expired, or when its pid is dead on this host. It is renewed before every write. |
 | `state.json` | Idle clocks (per address `created_ms`, an opaque fingerprint and the observed start), plus which incarnations are archived and whether completely. It is written atomically (temp file, fsync, rename). A malformed file is moved aside as `state.json.bad-<ms>` and every clock restarts. |
-| `status.json` | Sanitized status for the panel (schema 2): counts, candidates (address, `created_ms`, pid, foreground pid, turn, `status_ms`, App space/tab ids, idle times, token, blocker codes), archive totals and outcomes. It holds no names, paths, titles, labels or screen text. |
+| `status.json` | Sanitized status for the panel (schema 2): counts, candidates (address, `created_ms`, pid, foreground pid, turn, `status_ms`, App space/tab ids, idle times, token, blocker codes), archive totals and outcomes. It holds no names, paths, titles, labels or screen text. It also has `accruing` and `proof` (below). |
 | `salt` | Per-host salt for screen hashes. |
 | `archive/` | Write-once captures of finished terminals. They are local only and contain history. |
+
+`status.json` also carries two summaries:
+
+- **`accruing`** (`count`, `max_elapsed_ms`, `nearest_ms`) covers the live
+  clocks that would be settle-eligible when due: no terminal or topology
+  blockers, at any age. `nearest_ms` is the threshold minus the longest of
+  them, floored at 0. It is information only and changes no eligibility. It is
+  `null` after a failed pass.
+- **`proof`** (`first_ok_ms`, `last_ok_ms`, `ok_passes`, `failed_passes`,
+  `gaps`, `max_ok_gap_ms`) holds counters and timestamps of the passes this
+  service actually ran.
+  - It is carried from the previous `status.json`, which is read under the
+    lease, so it survives restarts.
+  - A gap is a successful pass that came more than max(150 s, 3 intervals)
+    after the previous success, or before it by the clock. `max_ok_gap_ms` is
+    the longest time between consecutive successes.
+  - A failed pass only increments `failed_passes`.
+  - An unreadable status file starts the proof over; nothing is backfilled.
+
+The panel's host line shows "N clocks accruing, nearest due in …".
 
 Supervisor examples (the install itself is left to the operator):
 

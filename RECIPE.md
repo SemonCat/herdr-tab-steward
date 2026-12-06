@@ -8,7 +8,7 @@ holds no clocks and writes no files. See README.md for the service.
 
 - **Header:** "Tab Steward", semibold `foreground`.
 - **Note** in `dim`, 11 px: "A headless observer on each host keeps the idle clocks. Nothing is closed or removed: herdr-core can't show input state, close conditionally or remove safely. Idle plain shells may be settled (hidden, still running) after a fresh host check."
-- **One line per host** in 11 px: "<host>: N live · K idle ≥ Hh · A finished archived (P partial)" in `muted`. When the host's status can't be acted on, the line reads "<host>: no observer (…)" or "<host>: stale · read-only" in `blocked`.
+- **One line per host** in 11 px: "<host>: N live · K idle ≥ Hh · A finished archived (P partial) · C clocks accruing, nearest due in Xh Ym" in `muted`. The accruing part appears only when C > 0. When the host's status can't be acted on, the line reads "<host>: no observer (…)" or "<host>: stale · read-only" in `blocked`.
 - **Outcome** in `accent`, after a settle: "Settled the tab holding t7; it keeps running." or "Settle of t7 was refused."
 - **List:** one bordered card per candidate, longest idle first.
   - Line 1: the terminal address, plus the idle time in `idle`.
