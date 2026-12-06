@@ -30,7 +30,8 @@ export default class TabSteward extends View {
     cx.spawn(async (cx) => {
       try { this.result = await scan(api, { memory: this.memory }); } catch { this.result = { error: true, hosts: [], rows: [] }; }
       const a = this.result.action;
-      if (a) this.note = a.ok ? `Settled the tab holding ${a.address}; it keeps running.` : `Settle of ${a.address} was refused.`;
+      if (a) this.note = a.ok ? `Asked Herdr to settle the tab holding ${a.address} (accepted, not verified); it keeps running.`
+        : `Settle of ${a.address} is unverified: Herdr gave no clear acceptance.`;
       this.busy = false;
       cx.notify();
     });

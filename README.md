@@ -6,8 +6,9 @@ terminals locally, and lets the panel settle (hide) idle shells. It never
 closes, kills or removes anything. Earlier versions were an App mod that
 closed tabs on its own. That code is gone; it remains in the Git history.
 
-Targets herdr-core 0.1.23 (protocol generation 1). Node 22 or later, no
-dependencies.
+Targets herdr-core 0.1.23 (protocol generation 1). Node 22 or later and
+Python 3 (standard library only, for the observer lock; see Service). No
+packages to install.
 
 ## What it does today
 
@@ -23,11 +24,19 @@ the read methods `hello`, `terminal.list`, `terminal.get`, `terminal.read` and
   state, pid, foreground process, status and `status_ms`, `turn`, title, labels,
   size, a hash of the screen, and whether the root shell has child processes.
   - **One row's clock restarts** on any such change, on a new identity (same
-    address, different `created_ms`) or on an unreadable screen.
+    address, different `created_ms`), on an unreadable screen, or when its App
+    placement changes: it moves to another tab or space, or a layout blocker
+    (`last-tab`, `multi-pane`, `multi-tab`, `no-app-tab`, `app-unknown`)
+    appears or lifts. So no clock carries time from before it was eligible.
   - **Every clock restarts** on a new Core id or protocol generation, on a
     failed or malformed read, on a gap of more than max(150 s, 3 intervals)
     between passes, when the wall clock goes backwards, and when the threshold
     is lowered.
+  - **Sleep counts as a gap.** While the host sleeps nothing is observed, and
+    Core has no trusted history of what happened meanwhile, so the next pass
+    restarts every clock. A Mac that sleeps every night may never reach 168 h
+    of continuous observation. That is intended: unobserved time is never
+    counted as idle.
 - **A just-started or recovering terminal** is a live row that has no pid or
   foreground yet. It is tracked as `pending`: it is blocked, and its own clock
   restarts on every pass until it is complete. Other rows are unaffected. A row
@@ -90,12 +99,25 @@ install must provide that launcher, executable, on every host.
 
 - **`run`** stays in the foreground and logs one line per pass to stderr. On
   SIGTERM or SIGINT it waits for the pass in flight to finish, then releases
-  the lease and exits 0.
+  the lock and exits 0. If the lock is ever lost, it stops.
 - **`once`** runs one pass. Exit codes: 0 ok, 1 pass failed, 2 usage, 3 another
-  observer holds the lease (or the lease was lost mid-pass).
-- **Lease checks:** both re-check the lease before every state, archive and
-  status write. A pass that lost the lease writes nothing more.
-- **`check`** is read-only and needs no lease. It re-proves one candidate on its
+  observer holds the lock (or it was lost mid-pass).
+- **Observer lock:** `run` and `once` take an exclusive kernel advisory lock
+  (`flock`) on `observer.lock` in the state directory and hold it for the
+  process's lifetime. Node has no `flock`, so a small Python 3 helper (stdlib
+  `fcntl`, Linux and macOS) takes the lock and holds it until its stdin closes.
+  When the observer exits or dies, the kernel releases the lock. The file's
+  content is never read and the file is never deleted. A second observer
+  exits 3. If Python is missing or the lock file is unsafe (a symlink, not a
+  regular file, another owner), the observer refuses to run (exit 1). Pass
+  `--python /abs/path/python3` or set `TAB_STEWARD_PYTHON` when the supervisor's
+  `PATH` doesn't reach it. Every state, archive and status write first checks
+  the lock is still held.
+- **State directory safety:** the state and archive directories are created
+  0700. An existing one that is a symlink or owned by another user is refused
+  and nothing is written. Group or other permissions on an owned one are
+  removed. `check` only reads, and refuses a directory others can write.
+- **`check`** is read-only and needs no lock. It re-proves one candidate on its
   own host:
   - the status is `ok` and current;
   - the candidate is attested with this terminal, `created_ms` and token, and
@@ -117,7 +139,7 @@ on any host). It holds:
 
 | File | Content |
 |---|---|
-| `lease.json` | The single owner: token, pid, host, expiry (3 intervals, at least 150 s). It can be taken over once expired, or when its pid is dead on this host. It is renewed before every write. |
+| `observer.lock` | Target of the kernel lock. Its content means nothing. |
 | `state.json` | Idle clocks (per address `created_ms`, an opaque fingerprint and the observed start), plus which incarnations are archived and whether completely. It is written atomically (temp file, fsync, rename). A malformed file is moved aside as `state.json.bad-<ms>` and every clock restarts. |
 | `status.json` | Sanitized status for the panel (schema 2): counts, candidates (address, `created_ms`, pid, foreground pid, turn, `status_ms`, App space/tab ids, idle times, token, blocker codes), archive totals and outcomes. It holds no names, paths, titles, labels or screen text. It also has `accruing` and `proof` (below). |
 | `salt` | Per-host salt for screen hashes. |
@@ -134,7 +156,7 @@ on any host). It holds:
   `gaps`, `max_ok_gap_ms`) holds counters and timestamps of the passes this
   service actually ran.
   - It is carried from the previous `status.json`, which is read under the
-    lease, so it survives restarts.
+    lock, so it survives restarts.
   - A gap is a successful pass that came more than max(150 s, 3 intervals)
     after the previous success, or before it by the clock. `max_ok_gap_ms` is
     the longest time between consecutive successes.
@@ -220,8 +242,8 @@ It never runs `tab.close` and never kills anything. **Show** runs
   checked by the App panel itself.
 - **A settle is checked, not atomic.** Core and the host are rechecked, and the
   App is read last and synchronously, but nothing in Core holds them still.
-- **The lease is a file, not a kernel lock.** A take is confirmed by reading it
-  back, and it is re-checked before every write.
+- **The lock is advisory.** It excludes other Tab Steward observers, not
+  unrelated programs that write the state directory.
 
 ## Tests
 

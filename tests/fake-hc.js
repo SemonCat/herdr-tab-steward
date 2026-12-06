@@ -43,7 +43,8 @@ function handle(line) {
       return ok({ terminals: w.terminals.filter((t) => p.all || t.state === "live"), hidden_finished: 0, machines: [] });
     case "terminal.get": {
       const t = find(p.terminal);
-      return t ? ok(t) : err(m.id, "not_found");
+      const o = (w.getOverride ?? {})[p.terminal]; // a change seen only by a later exact get
+      return t ? ok(o ? { ...t, ...o } : t) : err(m.id, "not_found");
     }
     case "terminal.read": {
       const t = find(p.terminal);

@@ -192,7 +192,9 @@ export async function scan(api, { memory, now = Date.now() }) {
     memory.backoff.set(r.address, { n, until: tick + Math.min(64, 2 ** n) });
     let res;
     try { res = await api.run("tab.settle", { id: r.tab }); } catch { res = { error: "run-failed" }; }
-    action = { kind: "settle", address: r.address, tab: r.tab, ok: !(isObj(res) && res.error) };
+    // Only an explicit, error-free answer counts as accepted; nothing here verifies the effect.
+    const accepted = isObj(res) && !res.error && res.ok !== false;
+    action = { kind: "settle", address: r.address, tab: r.tab, ok: accepted };
     break;
   }
   for (const k of [...memory.backoff.keys()]) if (!rows.some((r) => r.address === k && r.ready)) memory.backoff.delete(k);

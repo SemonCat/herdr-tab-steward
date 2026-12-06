@@ -328,8 +328,8 @@ test("proof: counts passes and gaps durably across restart; failures don't advan
     assert.deepEqual(st.accruing, { count: 0, max_elapsed_ms: null, nearest_ms: null });
     sb.update((w) => { w.docs["herdr-app"] = appDoc([{ id: "s", tabs: [{ id: "a", terminals: ["t1"] }, { id: "b", terminals: ["t2"] }, { id: "c", terminals: ["t3"] }] }]); });
     clock.now += MIN;
-    st = await runFor(config(sb, clock), clock, 4); // now t1 and t3 qualify; their clocks have run since T0
-    assert.deepEqual(st.accruing, { count: 2, max_elapsed_ms: 8 * MIN, nearest_ms: 2 * MIN });
+    st = await runFor(config(sb, clock), clock, 4); // the layout change lifted their protections: their clocks restarted, then 4 minutes accrue
+    assert.deepEqual(st.accruing, { count: 2, max_elapsed_ms: 4 * MIN, nearest_ms: 6 * MIN });
     assert.deepEqual(st.candidates, []);
     assert.equal(st.counts.settleable, 0);
 
@@ -340,9 +340,9 @@ test("proof: counts passes and gaps durably across restart; failures don't advan
     assert.equal(st.proof.first_ok_ms, T0);
     assert.equal(st.proof.gaps, 0);
     assert.equal(st.proof.max_ok_gap_ms, 2 * MIN);
-    assert.equal(st.accruing.max_elapsed_ms, 10 * MIN, "accrual carried across the restart");
-    assert.equal(st.accruing.nearest_ms, 0);
-    assert.equal(st.counts.settleable, 2, "settle-eligible only once the threshold is reached");
+    assert.equal(st.accruing.max_elapsed_ms, 6 * MIN, "accrual carried across the restart");
+    assert.equal(st.accruing.nearest_ms, 4 * MIN);
+    assert.equal(st.counts.settleable, 0, "not settle-eligible before the threshold");
     assert.equal(st.candidates.find((c) => c.terminal === "t2").settle, false, "the pinned one is listed, never eligible");
 
     // A failed pass counts as failed and leaves the last success alone.

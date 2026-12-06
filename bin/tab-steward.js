@@ -8,16 +8,17 @@
 //                        read-only same-host recheck of one candidate (for the App panel)
 //
 // Options: --idle-hours N (default 168, 1-720), --interval S (default 60),
-// --state-dir DIR, --hc PATH. Env: TAB_STEWARD_STATE_DIR, TAB_STEWARD_HC.
+// --state-dir DIR, --hc PATH, --python PATH (the lock helper; default python3).
+// Env: TAB_STEWARD_STATE_DIR, TAB_STEWARD_HC, TAB_STEWARD_PYTHON.
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
 import { pass, hasChildren } from "../lib/observer.js";
 import { check } from "../lib/check.js";
-import { Lease, stateDir, ensureDir, readText, writeAtomic } from "../lib/store.js";
-import { idleHoursToMs, maxGapMs } from "../lib/policy.js";
+import { Lock, stateDir, ensureDir, safeDir, readText, writeAtomic } from "../lib/store.js";
+import { idleHoursToMs } from "../lib/policy.js";
 
-const USAGE = "usage: tab-steward run|once|status|check [--idle-hours N] [--interval S] [--state-dir DIR] [--hc PATH] [--terminal T --created MS --token X]";
+const USAGE = "usage: tab-steward run|once|status|check [--idle-hours N] [--interval S] [--state-dir DIR] [--hc PATH] [--python PATH] [--terminal T --created MS --token X]";
 
 async function main(argv) {
   let parsed;
@@ -26,7 +27,7 @@ async function main(argv) {
       args: argv, allowPositionals: true,
       options: {
         "idle-hours": { type: "string" }, interval: { type: "string" },
-        "state-dir": { type: "string" }, hc: { type: "string" }, help: { type: "boolean", short: "h" },
+        "state-dir": { type: "string" }, hc: { type: "string" }, python: { type: "string" }, help: { type: "boolean", short: "h" },
         terminal: { type: "string" }, created: { type: "string" }, token: { type: "string" },
       },
     });
@@ -60,9 +61,10 @@ async function main(argv) {
   if (cmd === "check") {
     const created = Number(o.created);
     if (!o.terminal || o.terminal.includes("/") || !Number.isInteger(created) || !o.token) { console.error(USAGE); return 2; }
-    const salt = readText(path.join(dir, "salt"))?.trim();
     let r;
-    if (!salt) r = { ok: false, reasons: ["no-observer"], terminal: o.terminal, created_ms: created };
+    const salt = safeDir(dir) ? readText(path.join(dir, "salt"))?.trim() : undefined;
+    if (salt === undefined && !safeDir(dir)) r = { ok: false, reasons: ["state-dir-unsafe"], terminal: o.terminal, created_ms: created };
+    else if (!salt) r = { ok: false, reasons: ["no-observer"], terminal: o.terminal, created_ms: created };
     else {
       cfg.hashScreen = (text) => createHash("sha256").update(salt).update(text).digest("hex").slice(0, 32);
       r = await check(cfg, { terminal: o.terminal, created, token: o.token });
@@ -71,21 +73,25 @@ async function main(argv) {
     return r.ok ? 0 : 1;
   }
 
-  ensureDir(dir);
-  const lease = new Lease(dir, { ttlMs: maxGapMs(intervalMs) });
-  if (!lease.acquire()) { cfg.log("another observer holds the lease; not observing"); return 3; }
+  try { ensureDir(dir); } catch (e) { cfg.log(`state directory refused: ${e.message}; nothing done`); return 1; }
+  // Held for this process's lifetime; the kernel drops it if we die.
+  const lease = new Lock(dir, { python: o.python });
+  const got = await lease.acquire();
+  if (got === "busy") { cfg.log("another observer holds the lock; not observing"); return 3; }
+  if (got !== "locked") { cfg.log(`lock unavailable (${got}); not observing`); return 1; }
   // A per-host salt, kept with the state so screen hashes survive restarts
   // but can't be matched against text outside this machine.
   const saltFile = path.join(dir, "salt");
   let salt = readText(saltFile)?.trim();
   if (!salt) { salt = randomBytes(16).toString("hex"); writeAtomic(saltFile, salt); }
   cfg.hashScreen = (text) => createHash("sha256").update(salt).update(text).digest("hex").slice(0, 32);
-  cfg.stillOwner = () => lease.acquire();
+  cfg.stillOwner = () => lease.held();
 
   const once = async () => {
-    if (!lease.acquire()) { cfg.log("another observer holds the lease; not observing"); return 3; }
+    if (!lease.held()) { cfg.log("lock lost; not observing"); return 3; }
     const st = await pass(cfg);
-    if (st.reason === "lease-lost") { cfg.log("lease lost during the pass; nothing more written"); return 3; }
+    if (st.reason === "lease-lost") { cfg.log("lock lost during the pass; nothing more written"); return 3; }
+    if (st.reason === "state-dir-unsafe") { cfg.log("state directory became unsafe; nothing written"); return 1; }
     const c = st.counts;
     const archived = st.actions.filter((a) => a.outcome.startsWith("archived")).length;
     cfg.log(st.ok
@@ -95,7 +101,7 @@ async function main(argv) {
   };
 
   if (cmd === "once") {
-    try { return await once(); } finally { lease.release(); }
+    try { return await once(); } finally { await lease.release(); }
   }
 
   // run: a stop request waits for the pass in flight before the lease is released.
@@ -108,7 +114,7 @@ async function main(argv) {
       stop = true;
       if (timer) clearTimeout(timer);
       try { await inflight; } catch { /* already logged */ }
-      lease.release();
+      await lease.release();
       resolve(0);
     };
     process.on("SIGTERM", finish);
@@ -116,8 +122,9 @@ async function main(argv) {
     const loop = async () => {
       if (stop) return;
       inflight = once().catch((e) => { cfg.log(`pass error: ${e.message}`); });
-      await inflight;
+      const code = await inflight;
       inflight = null;
+      if (code === 3) { cfg.log("lock lost; stopping"); return finish(); }
       if (!stop) timer = setTimeout(loop, intervalMs);
     };
     loop();
