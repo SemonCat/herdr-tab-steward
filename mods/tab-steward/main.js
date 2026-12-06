@@ -119,7 +119,13 @@ export default class TabSteward extends View {
 
   row(r, t) {
     const label = `${r.spaceName || "space"} › ${r.name || "tab"}`;
-    const why = r.actionable ? `${r.kind} · may settle` : `review only · ${r.reviewOnly[0] ?? r.kind}`;
+    // Armed lists counting tabs that aren't candidates too: say which kind of
+    // "not actionable" each one is, not "review only" for all of them.
+    const why = r.actionable ? `${r.kind} · may settle`
+      : r.protections.length ? `protected · ${r.protections[0]}`
+      : r.reviewOnly.length ? `review only · ${r.reviewOnly[0]}`
+      : !r.candidate ? `${r.kind} · under ${Math.round(this.threshold / HOUR)}h idle`
+      : `review only · ${r.kind}`;
     let close = "";
     if (this.closeArmed && r.closeBlockers) {
       // What the countdown will meet when it runs out, said up front.

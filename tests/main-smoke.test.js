@@ -303,5 +303,9 @@ test("armed panel lists every counting tab with its countdown and the exception 
   assert.match(all, /settle next \(input-unproven\)/);
   assert.match(all, /countdown 8h 00m, then keep \(agent\)/);
   assert.match(all, /exempt: pinned/);
+  assert.match(all, /shell · under 10h idle/, "a counting non-candidate is not called review-only");
+  assert.match(all, /protected · pinned/);
+  assert.match(all, /shell · may settle/);
+  assert.ok(!/review only · shell/.test(all));
   assert.match(all, /Herdr can't show whether a shell holds a draft/);
 });

@@ -3,7 +3,8 @@
 // into the normalized snapshot policy.js works on. The only commands it ever
 // runs are `tab.settle` and (armed auto-close only) `tab.close`, each on one
 // exact tab id, from pass(). An armed pass may settle instead of closing when
-// the only thing missing is proof of the shell's input state.
+// the only thing missing is proof of the shell's input state; that settle is
+// re-proved fresh like a close, minus the prompt proof and the reservation.
 import {
   MAX_GAP_MS, MAX_PASS_MS, opaque, freshState, parseState, serializeState,
   leaseHeldByOther, observe, settleBlocker, closeBlockers, promptMatches, idleThreshold,
@@ -294,7 +295,8 @@ async function save(api, path, state, expected) {
 // A failed pass (Herdr data unavailable, clock backwards, too slow) breaks
 // continuity: the next good pass restarts every clock, even within 150 s.
 // Any action needs this pass's observation saved (CAS) and a fresh Core and
-// App read that match it; a close also re-proves its shell gates fresh.
+// App read that match it; a close, and a settle-instead, also re-prove the
+// shell gates fresh (only a close needs the prompt proof and a reservation).
 // The proof file (canary or monitor) is written once per pass, after the pass
 // has finished, so it can record what the action actually did.
 export async function pass(api, options) {
@@ -380,7 +382,8 @@ export async function runPass(api, {
   const result = { rows, state, saved, globalReset, problem: loaded.problem, action: null, t0, threshold };
 
   // `instead`: a settle the close arm authorizes, in place of a close the
-  // platform can't make safe. It goes through every settle check below.
+  // platform can't make safe. It goes through every settle check below and
+  // also re-proves the close's root, children, screen and last-tab facts.
   let target = null, kind = "settle", instead = false;
   if (request) target = rows.find((r) => r.id === request.tabId) ?? { missing: request.tabId };
   else {
@@ -408,29 +411,33 @@ export async function runPass(api, {
   if (!fc || !snap.core.keys) return stop("core-inventory-incomplete");
   if (coreView(fc.keys, fc.details, focus) !== coreView(snap.core.keys, snap.core.details, focus)) return stop("core-moved");
 
+  // A close, and a settle in place of one, were chosen because the shell had
+  // no foreground job, no children and an unchanged screen. Both re-prove that
+  // from fresh reads, not from the snapshot. Only a close also needs the
+  // prompt proof: a settle-instead exists exactly because there is none.
+  const proving = kind === "close" || instead;
   let root = null;
-  if (kind === "close") {
-    // Re-prove the close gates from fresh reads, not from the snapshot.
+  if (proving) {
     root = target.paneTerms[0];
     const d = fc.details.get(root)?.d;
     const term = snap.terminals.get(root);
     if (!d || !rootGate(d)) return stop("root-gate");
-    const sc = await readScreen(api, root, prev.salt, d.labels[PROMPT_LABEL]);
+    const sc = await readScreen(api, root, prev.salt, kind === "close" ? d.labels[PROMPT_LABEL] : null);
     if (!sc || sc.hash !== snap.screens.get(root)) return stop("screen-changed");
-    if (!sc.prompt) return stop("prompt-mismatch");
+    if (kind === "close" && !sc.prompt) return stop("prompt-mismatch");
     const kids = await hasChildren(api, d.pid);
     if (kids !== false) return stop(kids ? "child-processes" : "children-unknown");
-    if (!term?.promptLabel) return stop("input-unproven");
+    if (kind === "close" && !term?.promptLabel) return stop("input-unproven");
   }
   // Nobody invalidated or advanced the observation since we saved it.
   if ((await loadState(api, path)).text !== savedText) return stop("state-changed");
 
-  if (kind === "close") {
+  if (proving) {
     // Each slow preflight above (screen read, pgrep, state read) leaves a
-    // window in which a Core-only pin, a lost designation or a new child could
-    // arrive, none of which the synchronous App check below can see. Re-prove
-    // the Core facts and the children last, after the slow awaits. This
-    // narrows that window; it is not an atomic compare-and-close.
+    // window in which a Core-only pin, a changed label, a foreground job or a
+    // new child could arrive, none of which the synchronous App check below
+    // can see. Re-prove the Core facts and the children last, after the slow
+    // awaits. This narrows that window; it is not an atomic compare-and-act.
     const fc2 = await freshCore(api);
     if (!fc2) return stop("core-inventory-incomplete");
     if (coreView(fc2.keys, fc2.details, focus) !== coreView(snap.core.keys, snap.core.details, focus)) return stop("core-moved");
@@ -439,20 +446,23 @@ export async function runPass(api, {
     const kids2 = await hasChildren(api, d2.pid);
     if (kids2 !== false) return stop(kids2 ? "child-processes" : "children-unknown");
 
-    // Reserve the attempt (CAS) before anything can issue the command, so an
-    // ambiguous outcome — or a crash between the command and its verification
-    // — can never be retried, by this copy or by one started later. Reserving
-    // this early can only suppress a close; it never relaxes a protection.
-    const reserved = { ...state, closeTried: { ...state.closeTried, [tabId]: t1 } };
-    if (!(await save(api, path, reserved, savedText))) return stop("reservation-failed");
-    state.closeTried[tabId] = t1;
+    // Close only: reserve the attempt (CAS) before anything can issue the
+    // command, so an ambiguous outcome — or a crash between the command and
+    // its verification — can never be retried, by this copy or by one started
+    // later. Reserving this early can only suppress a close; it never relaxes
+    // a protection. A settle is reversible and reserves nothing.
+    if (kind === "close") {
+      const reserved = { ...state, closeTried: { ...state.closeTried, [tabId]: t1 } };
+      if (!(await save(api, path, reserved, savedText))) return stop("reservation-failed");
+      state.closeTried[tabId] = t1;
+    }
 
-    // The last await before the command: prove the screen once more, so a
-    // draft typed during the Core recheck, the second pgrep or the
+    // The last await before the command: prove the screen once more, so
+    // input or output during the Core recheck, the second pgrep or the
     // reservation write still aborts.
-    const sc2 = await readScreen(api, root, prev.salt, d2.labels[PROMPT_LABEL]);
+    const sc2 = await readScreen(api, root, prev.salt, kind === "close" ? d2.labels[PROMPT_LABEL] : null);
     if (!sc2 || sc2.hash !== snap.screens.get(root)) return stop("screen-changed");
-    if (!sc2.prompt) return stop("prompt-mismatch");
+    if (kind === "close" && !sc2.prompt) return stop("prompt-mismatch");
   }
 
   // Final look, with no await between it and the command.
@@ -466,13 +476,13 @@ export async function runPass(api, {
     return stop("app-unavailable");
   }
   if (appCheck(fresh, tabId) !== appCheck(snap.raw, tabId)) return stop("moved");
-  if (kind === "close") {
+  if (proving) {
     const space = (Array.isArray(fresh.spaces) ? fresh.spaces : []).find((s) => (s?.tabs ?? []).some((t) => t?.id === tabId));
     const others = (space?.tabs ?? []).filter((t) => t?.id !== tabId);
     if (!others.length) return stop("last-tab");
     if (!others.some((t) => !t.settled)) return stop("last-visible-tab");
-    // One attempt per tab per copy: an ambiguous outcome is never retried.
-    (memory.attempted ??= new Set()).add(tabId);
+    // One close attempt per tab per copy: an ambiguous outcome is never retried.
+    if (kind === "close") (memory.attempted ??= new Set()).add(tabId);
   }
   let r;
   try { r = await api.run(kind === "close" ? "tab.close" : "tab.settle", { id: tabId }); } catch { r = { error: "run-failed" }; }

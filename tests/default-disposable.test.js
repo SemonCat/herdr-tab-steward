@@ -377,3 +377,93 @@ test("monitor proof: counts running countdowns and settle-instead rows, unlabele
   assert.equal(p.closeAttempts, 0);
   assert.equal(p.actionsCompleted, 1);
 });
+
+// ---------- settle-instead re-proves the shell fresh, like a close ----------
+
+// Mutate right after the pass saves its observation (before any fresh read).
+const afterSave = (mutate) => (w, api) => {
+  const real = api.writeTextFile;
+  api.writeTextFile = async (...a) => { await real(...a); if (a[0] === PATH) { mutate(w); api.writeTextFile = real; } };
+};
+// Mutate while the pass reads the state back: after the first fresh Core
+// read, screen read and pgrep, before the second ones.
+const duringFinalStateRead = (mutate) => (w, api) => {
+  const realW = api.writeTextFile;
+  api.writeTextFile = async (...a) => {
+    await realW(...a);
+    if (a[0] !== PATH) return;
+    api.writeTextFile = realW;
+    const realR = api.readTextFile;
+    api.readTextFile = async (p) => { const t = await realR(p); mutate(w); api.readTextFile = realR; return t; };
+  };
+};
+
+const lateRaces = [
+  ["after the save", "a child process starts", afterSave, (w) => { w.children[101] = true; }, "child-processes"],
+  ["after the save", "pgrep stops working", afterSave, (w) => { w.children[101] = undefined; }, "children-unknown"],
+  ["after the save", "the screen changes (input or output)", afterSave, (w) => { w.screens.t1 += "git pu"; }, "screen-changed"],
+  ["after the save", "a foreground job starts", afterSave, (w) => { w.core[0].foreground = { pid: 900, name: "vim", argv: ["vim"], cwd: "/synthetic" }; }, "core-moved"],
+  ["after the save", "a Core-only descendant goes live", afterSave, (w) => { w.core.push(rich("t50", 150, "node", {}, { parent: "t1" })); }, "core-moved"],
+  ["after the save", "a Core-only pin appears", afterSave, (w) => { w.core[0].labels["herdr.pinned"] = ""; }, "core-moved"],
+  ["during the last state read", "a child process starts", duringFinalStateRead, (w) => { w.children[101] = true; }, "child-processes"],
+  ["during the last state read", "a foreground job starts", duringFinalStateRead, (w) => { w.core[0].foreground = { pid: 900, name: "vim", argv: ["vim"], cwd: "/synthetic" }; }, "core-moved"],
+  ["during the last state read", "the screen changes", duringFinalStateRead, (w) => { w.screens.t1 += "x"; }, "screen-changed"],
+  ["after the save", "the other visible tabs get settled", afterSave, (w) => { w.spaces[0].tabs[1].settled = true; w.spaces[0].tabs[2].settled = true; }, "moved"],
+];
+for (const [when, name, hook, mutate, why] of lateRaces) {
+  test(`settle-instead refused when, ${when}, ${name} (${why})`, async () => {
+    const w = world();
+    const api = settling(w, fakeApi(w));
+    await run(api, T0, T0 + TH - MAX_GAP_MS, armed);
+    hook(mutate)(w, api);
+    const r = await at(api, T0 + TH, armed);
+    assert.equal(r.action.kind, "settle");
+    assert.equal(r.action.instead, "input-unproven");
+    assert.equal(r.action.why, why);
+    assert.deepEqual(api.calls.run, []);
+  });
+}
+
+test("settle-instead refused when the screen changes after its second pgrep (the last await)", async () => {
+  const w = world();
+  const api = settling(w, fakeApi(w));
+  await run(api, T0, T0 + TH - MAX_GAP_MS, armed);
+  let n = 0;
+  const realExec = api.exec;
+  api.exec = async (...a) => { const r = await realExec(...a); if (a[1][1] === "101" && ++n === 3) w.screens.t1 += "rm -rf build"; return r; };
+  const r = await at(api, T0 + TH, armed);
+  assert.equal(n, 3, "snapshot, first recheck, second recheck");
+  assert.equal(r.action.why, "screen-changed");
+  assert.deepEqual(api.calls.run, []);
+});
+
+test("settle-instead needs no prompt proof, reserves no close attempt, and never closes", async () => {
+  const w = world();
+  const api = settling(w, fakeApi(w));
+  const memory = {};
+  await run(api, T0, T0 + TH - MAX_GAP_MS, { ...armed, memory });
+  api.calls.exec.length = 0;
+  const r = await at(api, T0 + TH, { ...armed, memory });
+  assert.equal(r.action.ok, true);
+  assert.equal(r.action.instead, "input-unproven");
+  const st = parseState(api.files.get(PATH)).state;
+  assert.deepEqual(st.closeTried, {}, "a settle reserves nothing");
+  assert.ok(!memory.attempted?.has("tA"));
+  assert.deepEqual(closes(api), []);
+  assert.equal(api.calls.exec.filter((c) => c[2] === "101").length, 3, "pgrep re-proved twice before the settle");
+});
+
+test("genuine close stays gated: a late prompt mismatch still aborts it after the reservation", async () => {
+  const w = world();
+  w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
+  const api = fakeApi(w);
+  await run(api, T0, T0 + TH - MAX_GAP_MS, armed);
+  let n = 0;
+  const realExec = api.exec;
+  api.exec = async (...a) => { const r = await realExec(...a); if (a[1][1] === "101" && ++n === 3) w.screens.t1 = "user@box:~$ ls"; return r; };
+  const r = await at(api, T0 + TH, armed);
+  assert.equal(r.action.kind, "close");
+  assert.equal(r.action.why, "screen-changed");
+  assert.deepEqual(api.calls.run, []);
+  assert.ok(Number.isFinite(parseState(api.files.get(PATH)).state.closeTried.tA), "the close attempt was spent");
+});
