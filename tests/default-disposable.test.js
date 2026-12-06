@@ -709,3 +709,15 @@ test("a child that comes and goes during an unpinned countdown restarts it (prob
   assert.equal(row(r, "tA").closeIdleMs, 0);
   assert.deepEqual(closes(api), []);
 });
+
+test("an App-only opt-out arriving mid-pass stops a settle-instead at the final App compare (moved)", async () => {
+  const w = world();
+  const api = settling(w, fakeApi(w));
+  await run(api, T0, T0 + TH - MAX_GAP_MS, armed);
+  afterSave((x) => { x.terminals[0].labels["herdr.disposable"] = "no"; })(w, api);
+  const r = await at(api, T0 + TH, armed);
+  assert.equal(r.action.instead, "input-unproven");
+  assert.equal(r.action.why, "moved");
+  assert.deepEqual(api.calls.run, []);
+  assert.ok(!api.files.get(PATH).includes("herdr.disposable"), "no label in the state file");
+});

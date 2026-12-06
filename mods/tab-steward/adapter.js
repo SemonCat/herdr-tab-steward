@@ -84,7 +84,8 @@ async function coreDetail(api, address, listRow) {
 }
 
 // The App-side facts that must not move between a pass's snapshot and its action:
-// the full tab roster, every pin, focus, and the chosen tab's panes, agents and terminals.
+// the full tab roster, every pin, focus, and the chosen tab's panes, agents and
+// terminals (with each one's App-side opt-out as a boolean, never the label).
 export function appCheck(raw, tabId) {
   const spaces = Array.isArray(raw.spaces) ? raw.spaces : [];
   const panes = Array.isArray(raw.panes) ? raw.panes : [];
@@ -101,7 +102,7 @@ export function appCheck(raw, tabId) {
     agents: agents.filter((g) => g?.tab === tabId || addrs.has(g?.address))
       .map((g) => [g.address, word(g.status), g.seq ?? null, g.since ?? null, !!g.focused]).sort(),
     terms: terms.filter((t) => addrs.has(t?.address) || addrs.has(t?.parent) || t?.labels?.["herdr.tab"] != null)
-      .map((t) => [t.address, t.state ?? null, t.parent ?? null, t.labels?.["herdr.tab"] ?? null]).sort(),
+      .map((t) => [t.address, t.state ?? null, t.parent ?? null, t.labels?.["herdr.tab"] ?? null, opted(t.labels)]).sort(),
   });
 }
 
