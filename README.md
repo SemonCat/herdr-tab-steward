@@ -1,14 +1,16 @@
 # Tab Steward
 
-A small Herdr Desktop mod that watches your tabs and lists the ones nothing
-observable has happened in for a while. The default is **one week (168 h) of
-continuous observation**, configurable from 1 hour to 30 days. It is
-report-only by default.
+A small Herdr Desktop mod that closes tabs nothing observable has happened
+in for a while. That is its only job, and it is always on: once the panel is
+mounted, **every unpinned tab is disposable by default** and counts down.
+There is nothing to arm, no mode and no per-terminal label to add. The
+default countdown is **one week (168 h) of continuous observation**,
+configurable from 1 hour to 30 days.
 
-You can opt in to two kinds of action:
-
-- **Settle** idle tabs, by hand or automatically. Settling hides a tab and keeps it running.
-- **Auto-close** idle tabs. With the `unpinned` arm, **every unpinned tab is disposable by default** and counts down; no per-terminal label is needed. When the countdown runs out, a tab is closed only if fresh rechecks prove it safe. Otherwise it is settled instead, or kept, and the panel shows why. Arming is a separate opt-in for the whole app, never part of the mode cycle. The older `autoClose: true` arm keeps its labelled-only behaviour (see below).
+When a countdown runs out the tab is closed only if fresh rechecks prove it
+safe. Otherwise it is settled instead (hidden, still running) or kept, and
+the panel shows why. A tab is kept out of cleanup by pinning it, or by an
+explicit opt-out label.
 
 ![Tab Steward](preview.png)
 
@@ -28,116 +30,82 @@ The panel docks on the right (300 px). The mod **runs programs**, all read-only:
 
 - `hc ls --json` and `hc get <address> --json` for every terminal (4 at a time)
 - `hc read <address> --lines 40` for every pane terminal (at most 96 per pass)
-- `pgrep -P <pid>`, with its output discarded: for terminals labelled `herdr.disposable=1` on every pass, as before; and, only while an `unpinned` arm is active, also for each local pane whose root is a plain shell in its own foreground (at most 96 per pass)
+- `pgrep -P <pid>`, with its output discarded, for each local pane whose root is a plain shell in its own foreground (at most 96 per pass)
+
+It runs two Herdr commands, each on one exact tab id: `tab.close` and
+`tab.settle`. The Show button runs `tab.select` (navigation only).
 
 It writes only its own state files under `mods/tab-steward/`. It makes no
 network calls.
 
 ## Configuration (props)
 
-Set these as the mod's `props` where your layout places it. Every prop is
-optional.
+Set these as the mod's `props` where your layout places it. Both are
+optional; neither turns cleanup on or off.
 
 | Prop | Default | Meaning |
 |---|---|---|
-| `idleHours` | `168` | The observed-idle threshold. Clamped to 1–720. Anything that isn't a finite number means 168. |
-| `allowClose` | `false` | Must be exactly `true` before auto-close can be armed at all. |
-| `autoClose` | `false` | With `allowClose: true`, arms auto-close from the layout, with no clicking. Exactly `"unpinned"`: every unpinned tab counts down, no labels (the current default-disposable behaviour). Exactly `true`: the **legacy** arm, unchanged by upgrades: only terminals labelled `herdr.disposable=1` count down. Anything else, or either prop alone, does nothing. |
-| `armId` | *(none)* | Names this arm. Changing it starts the close clocks over, so a new rollout never inherits an older arm's observed time. |
-| `monitor` | `false` | Exactly `true`: an active install also keeps a health proof file (see below). |
-| `canary` | `false` | Exactly `true`: a forced report-only install (see below). Overrides everything else. |
-| `canaryIdleHours` | `1` | The threshold used only in canary mode, so candidates show up quickly during a short rollout. Clamped to 1–720. |
+| `idleHours` | `168` | The countdown. Clamped to 1–720. Anything that isn't a finite number means 168. |
+| `monitor` | `false` | Exactly `true`: also keep a health proof file (see below). |
+
+Props and stored settings from earlier versions are **ignored**:
+`allowClose`, `autoClose`, `armId`, `canary`, `canaryIdleHours`, and the
+`tab-steward.mode` / `tab-steward.autoclose` keys in `localStorage`. A layout
+that still sets `allowClose: false` or `canary: true` runs cleanup like any
+other. To keep a mod copy inert, don't mount it; `herdr-app check` never
+observes or acts.
 
 **Why a week by default.** Desktop Safari can close tabs after one day, one
 week or one month ([Apple: Safari tabs](https://support.apple.com/guide/safari/tabs-ibrw1045/mac)).
 Terminal sessions hold running processes and unsaved shell state, which are
 more fragile than web pages, so the middle option is the default.
 
-## Modes
+## The panel
 
-The header button cycles **Report-only** (the default) → **Manual settle** →
-**Auto-settle**. The choice is kept in `localStorage`. None of these modes
-closes anything.
+The panel shows what cleanup is doing, and has no switches:
 
-| Mode | What it does |
-|---|---|
-| Report-only | Lists candidates. No buttons, no commands. |
-| Manual settle | Adds **Show** (`tab.select`) and **Settle** (`tab.settle {id}`) to actionable rows. |
-| Auto-settle | Same as Manual, plus at most one settle per pass: the actionable tab that has been idle longest. |
+- the header, and "closes after Nh idle"
+- a note: "Every unpinned tab counts down. Pin a tab, or label its terminal herdr.disposable=0, to keep it. Herdr can't show whether a shell holds a draft, so a shell without an exact prompt label is settled, not closed."
+- the status: `N tabs watched · P protected · K idle ≥ Hh · C counting down`
+- the outcome of the last action, e.g. "Closed one idle shell tab (verified)." or "Settled one tab instead of closing it (input-unproven); it keeps running."
+- every counting tab and every idle candidate, with its countdown and what it will meet: "countdown 3h 10m, then close", "…then settle (input-unproven)", "…then keep (agent)", "close next", "settle next (input-unproven)", or "exempt: pinned"
+- a **Show** button per row, which only selects the tab
 
-**Auto-close** is separate, and never a step in that cycle. It can be armed
-two ways, both needing `allowClose: true`:
-
-- **From the layout:** `allowClose: true, autoClose: "unpinned"`. The panel starts armed and shows "Auto-close armed (layout, unpinned) · disarm".
-- **By hand:** click "Auto-close: off", then confirm within 20 s. The confirm button spells out what you get: "every unpinned tab counts down, no labels needed; a shell is closed only with an exact prompt label (drafts can't be seen), otherwise settled". A new hand arm is always `unpinned`.
-- **Legacy:** `allowClose: true, autoClose: true` (exactly `true`), and hand arms stored by earlier versions, keep the old **labelled-only** behaviour. Only terminals with Core `herdr.disposable=1` count down, the countdown runs only while every close gate holds, a matching declared prompt is required to close, and there is no settle-instead. The panel says "Legacy arm: only terminals labelled herdr.disposable=1 count down". An installed layout is never widened by an upgrade; switch to `"unpinned"` to widen it.
-
-One click disarms either; a layout arm comes back when the panel reloads.
-Each pass takes at most one action in total. The order is: a close (the
-longest countdown first, then the longest idle, then the tab id), then an
-armed settle-instead for an unlabeled shell (same order), then an
-auto-settle. A tab that is blocked never stands in front of one that isn't.
-A settle-instead is authorized by the arm, not by the mode, so it also
-happens in Report-only.
+Each pass takes at most one action. The order is: a close (the longest
+countdown first, then the longest idle, then the tab id), else a
+settle-instead for an unlabeled shell (same order). A tab that is blocked
+never stands in front of one that isn't.
 
 **Settle-instead backs off.** Each copy remembers, in memory only, every
 settle-instead it chose. That tab is then skipped for 2, 4, 8 … up to 64
-scan intervals after successive attempts, by both settle-instead and
-Auto-settle. So a tab whose settle keeps being refused can't take every pass
-from the other tabs. The memory is dropped once the tab stops being a
-settle-instead (settled, reset or gone) and on reload. Closes don't use this
-backoff: they keep their durable one-attempt reservation.
+scan intervals after successive attempts, so a tab whose settle keeps being
+refused can't take every pass from the other tabs. The memory is dropped
+once the tab stops being a settle-instead (settled, reset or gone) and on
+reload. Closes don't use this backoff: they keep their durable one-attempt
+reservation.
 
-**Auto-close is a switch, not a mode.** An armed auto-close keeps running
-while the mode button still says Report-only — that mode governs settling.
-The panel says so in as many words whenever both are true. Disarming is
-what stops closing, and it takes effect immediately: a pass already in
-flight checks the arm again right before its command, and a pass that
-started under a different arm is stopped even if you re-arm before it gets
-there.
+## Every unpinned tab counts down
 
-**Each arm is its own arm.** The close clock belongs to the arm that started
-it, recorded in the state file. Re-arming by hand, changing `armId`, or
-switching between a layout arm and a hand arm starts every close clock over
-— including when the panel was disarmed and re-armed between two samples,
-with nothing observed in between. Give each rollout its own `armId` if you
-want to be sure no earlier armed time carries over.
-
-## Auto-close: every unpinned tab counts down
-
-The rest of this section describes the `unpinned` arm. Under it, auto-close
-is **default-disposable**: every tab's close countdown runs, with no labels
-and no setup, unless the tab is **exempt**. While a tab is exempt it has no
-countdown at all. When the exemption lifts, a full new countdown starts from
-zero:
+Every tab's close countdown runs, with no labels and no setup, unless the
+tab is **exempt**. While a tab is exempt it has no countdown at all. When the
+exemption lifts, a full new countdown starts from zero:
 
 - **pinned:** a `herdr.pinned` label (even empty) in the App or in Core, or `agents().pinned`
 - **the space's last tab, or its last unsettled tab:** a sibling appearing or being unsettled lifts this, and the tab then needs a full threshold. The protection is also part of the idle fingerprint, so the idle clock restarts too.
-- **opted out:** a `herdr.disposable` label present, in Core or the App, with any value other than `1` (`0`, `no`, empty…). This keeps auto-close *and* its settle-instead away from the tab. It is not a protection, so settling the tab by hand, and Auto-settle mode, work as before.
+- **opted out:** a `herdr.disposable` label present, in Core or the App, with any value other than `1` (`0`, `no`, empty…). It keeps both the close and the settle-instead away from the tab.
 - **already attempted:** this tab id has had its one close attempt (see below)
 
-The countdown is the armed part of the idle clock. It starts when you arm,
-so arming never spends earlier history. It restarts whenever the tab's idle
+The countdown shares the tab's idle record. It restarts whenever the idle
 clock restarts: focus, being shown, any status, any observable change, an
-unreadable screen, a gap over 150 s, or a failed pass. It also restarts when
-you disarm, re-arm, change `armId`, or narrow `idleHours`. It also restarts
-when `pgrep` gives a different answer for the root (children appear, go, or
-can't be checked). Those extra probes gate the close clock only and aren't
-fingerprinted, so arming or disarming never restarts an idle clock.
+unreadable screen, a gap over 150 s, a failed pass, or a narrower
+`idleHours`. It also restarts when `pgrep` gives a different answer for the
+root (children appear, go, or can't be checked); those probes gate the
+countdown only and aren't part of the idle fingerprint.
 
-**One-time close-clock migration.** A legacy arm (`autoClose: true` or an
-old stored hand arm) saves its clocks under the same bare arm signature as
-the previous release, so upgrading keeps them exactly. `unpinned` clocks are
-saved as `cd2|unpinned|<arm>`, so switching an install to
-`autoClose: "unpinned"` starts every close clock from zero, once. State
-written by the interim unreleased builds of this change (`cd2|<arm>`)
-matches neither and also restarts once. No migration ever grants time; the
-idle clocks are untouched.
+**Upgrading.** The countdown is saved with the tag `cd2|unpinned`:
 
-Armed, the panel lists every counting tab, candidate or not, with
-"countdown 3h 10m, then close", "…then settle (input-unproven)" or "…then
-keep (agent)". So no countdown runs unseen, and nothing that won't be closed
-is presented as if it would be.
+- An install that was already running the `unpinned` arm (saved as `cd2|unpinned|<arm>`, e.g. `cd2|unpinned|props:unpinned-20261206T052040Z`) keeps every running countdown and its accrued time. The arm name no longer matters.
+- Any other install — never armed, the legacy labelled arm (`autoClose: true` or an old hand arm), or the interim `cd2|<arm>` builds — starts every countdown at the first pass after the upgrade and needs a full threshold. Nothing observed before can close a tab. Idle clocks, pins, opt-outs and close reservations are kept.
 
 ### When the countdown runs out: final exceptions
 
@@ -146,7 +114,7 @@ A tab whose countdown has reached the threshold is still closed only when
 
 1. It is an idle candidate under the normal rules below.
 2. **Not exempt and not protected:** not pinned, not opted out, not the space's last tab or last unsettled tab (the count uses the full roster, settled tabs included), not focused or shown.
-3. **Local, verifiable topology:** a single terminal pane, no mod panes, no other terminals labelled for the tab, no sub-agent descendants, no unknown parents, and complete `hc get` details for every terminal on the machine. Remote tabs are listed with their countdown and the reason `remote`, and are never closed or settled by auto-close: `hc ls` is local, so a remote inventory can't be verified.
+3. **Local, verifiable topology:** a single terminal pane, no mod panes, no other terminals labelled for the tab, no sub-agent descendants, no unknown parents, and complete `hc get` details for every terminal on the machine. Remote tabs are listed with their countdown and the reason `remote`, and are never closed or settled: `hc ls` is local, so a remote inventory can't be verified.
 4. **No workload:** the root never reported an agent status (`agent`), has no parent terminal, *is* the foreground process (`foreground-job`), is a known interactive shell whose `argv[0]` agrees with it exactly (`not-a-plain-shell`), and `pgrep -P <root pid>` exits 1 (`child-processes`; a timeout or error is `children-unknown`).
 5. **Proof of no draft.** See the next section. Without proof the reason is `input-unproven`. With a declared prompt that doesn't match the screen, it is `prompt-mismatch`.
 
@@ -164,7 +132,7 @@ is just as stable. So the mod never guesses.
 What that means for an ordinary, unlabeled local shell:
 
 - Its countdown runs like any other tab's.
-- When it runs out, and `input-unproven` is the **only** exception left (no workload, no pin, not last, local), the armed pass **settles** the tab instead of closing it. Settling hides the tab and keeps it running: nothing is lost, and a draft, if there was one, is still there when you open the tab. Before settling it re-proves, from fresh reads, everything it was chosen on, exactly as a close does except for the prompt proof. The checks: a saved pass, a fresh matching Core read, and the root gate (live, unpinned, no parent, a plain shell in its own foreground). Then the screen hash is unchanged and `pgrep` exits 1. The state file is unchanged, and the Core rows, root gate and `pgrep` are checked again after that read. A final screen hash read follows, then a check that it is still armed. Last, with no await before the command, the App roster, pins and focus are unchanged and another tab (and another unsettled tab) still exists. A child or a keystroke that arrives after the snapshot therefore stops it. It reserves no close attempt, and it happens at most once, since a settled tab isn't settled again.
+- When it runs out, and `input-unproven` is the **only** exception left (no workload, no pin, not last, local), the pass **settles** the tab instead of closing it. Settling hides the tab and keeps it running: nothing is lost, and a draft, if there was one, is still there when you open the tab. Before settling it re-proves, from fresh reads, everything it was chosen on, exactly as a close does except for the prompt proof. The checks: a saved pass, a fresh matching Core read, and the root gate (live, unpinned, no parent, a plain shell in its own foreground). Then the screen hash is unchanged and `pgrep` exits 1. The state file is unchanged, and the Core rows, root gate and `pgrep` are checked again after that read. A final screen hash read follows. Last, with no await before the command, the App roster, pins and focus are unchanged and another tab (and another unsettled tab) still exists. A child or a keystroke that arrives after the snapshot therefore stops it. It reserves no close attempt, and it happens at most once, since a settled tab isn't settled again.
 - It is **never closed**. That is the tradeoff: without proof of input state, an unlabeled shell is hidden, not ended.
 - A known draft (`prompt-mismatch`) or any workload gets neither a close nor a settle.
 
@@ -185,9 +153,9 @@ which is safe. A multi-line prompt is declared by its last line.
 The legacy pair `herdr.disposable=1` + `herdr.disposable.prompt=…` still
 counts as evidence. A leftover `herdr.disposable.prompt` whose
 `herdr.disposable` was removed does **not**: that terminal is never promoted
-to a close. Under `unpinned` it is at most settled; under a legacy arm it is
-out of scope, as before. If both labels are present, `herdr.idle.prompt`
-wins.
+to a close; it is at most settled. If both labels are present,
+`herdr.idle.prompt` wins. The legacy labels never enroll a tab: every
+unpinned tab counts down without them.
 
 ### Fresh proof before acting
 
@@ -203,7 +171,6 @@ from the snapshot:
 - the attempt is reserved in the state file (see below)
 - the screen is then read one last time and must still match the hash and the prompt, so a draft typed during any of those rechecks aborts
 - the pass is still under 30 s old
-- auto-close is still armed, and is still the *same* arm this pass started under
 - with no await before the command, the App roster, pins, focus and the tab are unchanged, and another tab (and another unsettled tab) still exists
 
 Herdr offers no compare-and-close, so a window remains, it is just a narrow
@@ -226,7 +193,7 @@ the clocks do not:
 - an ambiguous outcome — the command returned, but the tab is still there
 - a crash between the command and its verification
 - a reload, a restart, or a different copy of the mod
-- a reset of the idle clocks, and any change of arm
+- a reset of the idle clocks, and an upgrade
 
 So a tab that was once attempted is never attempted again while it exists,
 and the panel shows it as `close-attempted`. Because the reservation is
@@ -243,7 +210,7 @@ from the state file (or the file, which also restarts every clock).
 - Herdr exposes no input telemetry: no draft, no cursor, no last keypress. That is why an unlabeled shell is settled instead of closed (see above). Typing that leaves the screen exactly as it was (typed and then erased) can't be seen. Neither can reading without scrolling, or activity on another client between samples.
 - `pgrep -P` sees direct children only. It misses processes that were disowned, double-forked or started through `setsid`.
 - The prompt proof is only as good as the prompt you declare. A prompt that includes a clock or changing text never matches, and that is safe. A multi-line prompt has to be declared by its last line.
-- Remote tabs are never closed or auto-settled: `hc ls` is local, so a remote inventory can't be verified. They are listed with their countdown for review.
+- Remote tabs are never closed or settled: `hc ls` is local, so a remote inventory can't be verified. They are listed with their countdown for review.
 - A tab with several panes, an agent, or a foreground program is never closed, whatever its idle time: Herdr gives no way to prove that ending it loses nothing.
 
 ## What counts as idle
@@ -258,7 +225,7 @@ The clock restarts when any of these happens:
 - something observable changes:
   - an agent's `seq`/`since`, or a terminal's `status_ms`/`turn`
   - pane layout, terminals, creation times, pid or foreground process
-  - pins, descendants, children (for designated roots) or the prompt match (for designated terminals and terminals with prompt evidence)
+  - pins, descendants, children (for `herdr.disposable=1` roots, as in earlier versions) or the prompt match (for terminals with prompt evidence)
   - the opaque fingerprint of each pane terminal's screen plus its last 40 history lines, agents included
 - a screen can't be read, or details are inconsistent
 - the gap between saved samples exceeds **150 s**, or the state file is malformed
@@ -273,63 +240,37 @@ machine where any terminal lacks complete, consistent `hc get` details.
 saved sample. A pass that can't save leaves the earlier sample in place.
 After a crash, a new copy that starts within 150 s of the last *saved*
 sample continues the clocks; later than that, every clock restarts. Up to
-150 s between samples is accepted as observed time.
+150 s between samples is accepted as observed time. A pass's observer lease
+lasts 90 s (one scan short of the 150 s limit), so a reloaded or upgraded
+panel, which gets a new owner, takes over at its next scan and keeps the
+clocks instead of waiting out the lease and losing them to the gap rule.
 
 > **Sampled is not proven.** A candidate means "nothing observable
 > happened", not "nobody touched it".
 
-## Canary: forced report-only rollout
+## Monitor: a health proof
 
-`props: { "canary": true }` makes an install that **cannot act**:
+`props: { "monitor": true }` also keeps a proof file at
+`<appHome>/mods/tab-steward/.monitor.json`. It changes no behaviour. It is a
+small JSON object, saved with compare-and-swap, holding only bounded
+non-negative integers and epoch-millisecond times:
 
-- stored modes, `allowClose` and the close arm are all ignored
-- the panel shows no action buttons, and clicks start nothing
-- `pass()` refuses every action with `canary`
-
-It samples like a normal install, but into **separate files**, so a
-discarded dry run never primes a live close:
-
-- state: `<appHome>/mods/tab-steward/.canary-state.json`
-- proof: `<appHome>/mods/tab-steward/.canary.json`
-
-The proof is a small JSON object, saved with compare-and-swap, holding only
-bounded non-negative integers and epoch-millisecond times:
-
-- `firstPass` and `lastPass`: the first and last successful report-only pass
+- `firstPass` and `lastPass`: the first and last successful pass
 - `passes`, `savedPasses`, `unsavedPasses`, `failedPasses`, `slowPasses`, `clockBackwardPasses`
 - `gapsOverLimit` (sampling gaps over 150 s) and `maxGapMs`
 - `observations`: tab samples in total
-- cumulative counts: `protectedObservations`, `reviewOnlyObservations` (unknown or unverifiable), `resetObservations` (skipped or restarted), `candidateObservations`, `settleEligibleObservations`, `closeGateObservations`, `countdownObservations` (armed tabs counting down), `settleInsteadObservations` (due tabs whose only exception is `input-unproven`)
+- cumulative counts: `protectedObservations`, `reviewOnlyObservations` (unknown or unverifiable), `resetObservations` (skipped or restarted), `candidateObservations`, `settleEligibleObservations`, `closeGateObservations`, `countdownObservations` (tabs counting down), `settleInsteadObservations` (due tabs whose only exception is `input-unproven`)
 - `last`, the same counts from the latest pass
 - `maxCandidates` and `thresholdMs`
-- `mode` (`report-only-canary`), `armed` (always `false` here), `armedPasses`, and the action counts `actionAttempts`, `actionsCompleted`, `actionsRefused`, `closeAttempts`, `closesCompleted` — all forced to 0 in a canary
-
-It holds no names, labels, paths, ids or screen text.
-
-**Reading it honestly.** `lastPass - firstPass` is wall time, not observed
-time. App sleep, quitting, a closed panel or a hidden layout all stop
-sampling. They show up as `gapsOverLimit` and `maxGapMs`, not as an error.
-A rolling multi-day validation should be monitored from outside the mod.
-Passing a canary does **not** enable auto-close; that still needs
-`allowClose` and the in-panel arm.
-
-## Monitor: a health proof for an active install
-
-`props: { "monitor": true }` keeps the same proof file for an install that
-*can* act, at `<appHome>/mods/tab-steward/.monitor.json`. It observes
-production state as usual — unlike a canary, it has no separate state file
-and changes no behaviour.
-
-It holds the fields above, plus what actually happened:
-
-- `mode` is `active`, `armed` says whether auto-close was armed on the last pass, and `armedPasses` counts the armed ones
+- `mode` (always `active`), `armed` (always `true`) and `armedPasses` (every pass), kept for readers of the earlier format
 - `actionAttempts` and `actionsCompleted`: commands issued, and commands that came back accepted
 - `closeAttempts` and `closesCompleted`: the same for closes only — and `closesCompleted` is the stronger claim, since a close counts only once the tab is **verified** gone. A settle counts as completed when Herdr accepted it, which is not a verification that anything was hidden. A close that could not be verified counts as an attempt and not as a completion, and is never retried.
 - `actionsRefused`: actions a guard stopped before any command ran
 
-Like the canary proof, it holds only integers, epoch-millisecond times and
-two flags — no ids, names, paths, commands or screen text — and
-`lastPass - firstPass` is wall time, not observed time.
+It holds no ids, names, labels, paths, commands or screen text.
+`lastPass - firstPass` is wall time, not observed time: App sleep, quitting
+or a hidden panel stop sampling and show up as `gapsOverLimit` and
+`maxGapMs`, not as an error.
 
 ## Privacy
 
@@ -353,14 +294,11 @@ The tests run against a synthetic Herdr (bare `hc ls`, rich `hc get`, fake
 - pins (App and Core), descendants, last and last-visible tabs
 - unlabeled ordinary tabs starting and progressing their countdown, and settled (never closed) when it runs out
 - exemptions (App, Core and agent pins), last and last-visible tabs (a full threshold after a sibling appears), opt-outs, the focused tab, remote tabs
-- the legacy `autoClose: true` arm staying labelled-only and keeping its clocks; `"unpinned"` widening only when set
-- settle-instead backoff, and Auto-settle not handing the turn back
-- no child polling or fingerprint change for unarmed and legacy installs
 - known drafts, foreground jobs, children, unknown topology and missing evidence: neither close nor settle
-- countdown resets on an unreadable screen, a gap, a failed pass, a lease takeover, and clocks saved by the older policy
-- fair choice: longest countdown first, a blocked tab never in front, a close before a settle-instead
-- every close gate, and every fresh-proof refusal after the save
+- countdown resets on an unreadable screen, a gap, a failed pass and a lease takeover after the gap limit; a reloaded copy taking over 1–59 s after the last pass keeps the countdown
+- upgrades: a running `unpinned` countdown (including `props:unpinned-20261206T052040Z`) keeps its time; never-armed, legacy and interim state start a full new countdown with no instant close
+- fair choice: longest countdown first, a blocked tab never in front, a close before a settle-instead, settle-instead backoff
+- every close gate, and every fresh-proof refusal after the save, for closes and settle-instead alike
 - ambiguous closes that are never retried
-- arming that doesn't spend prior history, disarming, and threshold narrowing
-- the canary never acting, its separate state, and its proof counters
+- the mounted panel acting with no props, old disabled props, an old canary or the old legacy arm (end to end against the fake); check mode reading, writing and running nothing; every old prop and stored key giving the same pass
 - a source check that `tab.close` has exactly one call site

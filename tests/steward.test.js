@@ -24,12 +24,15 @@ async function scanRange(api, from, to, step = SCAN_MS) {
   return r;
 }
 const row = (r, id) => r.rows.find((x) => x.id === id);
+// Observed up to one gap short of the threshold, so nothing has acted yet;
+// at `now` tA (a plain shell, no labels) is due and is settled instead of
+// closed (input-unproven), which is the action most tests below try to stop.
 async function aged(mutateWorld) {
   const w = world();
   if (mutateWorld) mutateWorld(w);
   const api = fakeApi(w);
-  await scanRange(api, T0, T0 + TH, MAX_GAP_MS);
-  return { w, api, now: T0 + TH + SCAN_MS };
+  await scanRange(api, T0, T0 + TH - MAX_GAP_MS, MAX_GAP_MS);
+  return { w, api, now: T0 + TH };
 }
 
 // ---------- threshold ----------
@@ -87,11 +90,11 @@ test("real 60s cadence reaches a 1h threshold exactly at 60 scans", async () => 
 // ---------- real hc shape: bare ls, rich get ----------
 
 test("binds bare `hc ls` to exact `hc get <address> --json` details", async () => {
-  const { api } = await aged();
+  const { api, now } = await aged();
   const gets = api.calls.hc.filter((a) => a[0] === "get");
   assert.ok(gets.every((a) => a.length === 3 && a[2] === "--json"));
   assert.deepEqual([...new Set(gets.map((a) => a[1]))].sort(), ["t1", "t2", "t9"]);
-  const r = await scanAt(api, T0 + TH + SCAN_MS);
+  const r = await scanAt(api, now);
   assert.equal(row(r, "tA").actionable, true);
   assert.deepEqual(row(r, "tA").reviewOnly, []);
 });
@@ -109,9 +112,9 @@ test("a tab's own terminal without details: pin unknown, review-only, never sett
   w.getFails.add("t1");
   const api = fakeApi(w);
   await scanRange(api, T0, T0 + TH, MAX_GAP_MS);
-  const r = await scanAt(api, T0 + TH + SCAN_MS, { request: { tabId: "tA" } });
+  const r = await scanAt(api, T0 + TH + SCAN_MS);
   assert.ok(row(r, "tA").reviewOnly.includes("details-unavailable"));
-  assert.equal(r.action.ok, false);
+  assert.equal(r.action, null);
   assert.deepEqual(api.calls.run, []);
 });
 
@@ -140,28 +143,29 @@ test("inconsistent details reset the clock: wrong address, tab label disagreemen
 
 test("pin present only in `hc get` labels (ls is bare) protects, even empty", async () => {
   const { api, now } = await aged((w) => { w.core[0].labels["herdr.pinned"] = ""; });
-  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  const r = await scanAt(api, now);
   assert.ok(row(r, "tA").protections.includes("pinned"));
-  assert.equal(r.action.why, "pinned");
+  assert.equal(row(r, "tA").closeExempt, "pinned");
+  assert.equal(r.action, null);
   assert.deepEqual(api.calls.run, []);
 });
 
 test("descendant known only from `hc get` parent protects the tab", async () => {
-  const { api } = await aged((w) => {
+  const { api, now } = await aged((w) => {
     w.core.push(rich("t7", 107, "node", {}, { parent: "t2" }));
     w.terminals.push({ address: "t7", labels: {}, state: "live" });
   });
-  const r = await scanAt(api, T0 + TH + SCAN_MS);
+  const r = await scanAt(api, now);
   assert.ok(row(r, "tB").protections.includes("has-descendants"));
   assert.equal(row(r, "tB").candidate, false);
 });
 
 test("unknown parent protects", async () => {
-  const { api } = await aged((w) => {
+  const { api, now } = await aged((w) => {
     w.core.push(rich("t8", 108, "bash", { "herdr.tab": "tA" }, { parent: "t66" }));
     w.terminals.push({ address: "t8", labels: { "herdr.tab": "tA" }, state: "live" });
   });
-  const r = await scanAt(api, T0 + TH + SCAN_MS);
+  const r = await scanAt(api, now);
   assert.ok(row(r, "tA").protections.includes("parent-unknown"));
 });
 
@@ -343,12 +347,12 @@ function addSpace(w, id, tabs) {
 }
 
 test("last tab and last visible tab are protected; settled tabs count in the roster", async () => {
-  const { api } = await aged((w) => {
+  const { api, now } = await aged((w) => {
     addSpace(w, "s2", [["tS", false]]);
     addSpace(w, "s3", [["tP", false], ["tQ", true], ["tR", true]]);
     addSpace(w, "s4", [["tU", false], ["tV", false], ["tW", true]]);
   });
-  const r = await scanAt(api, T0 + TH + SCAN_MS);
+  const r = await scanAt(api, now);
   assert.ok(row(r, "tS").protections.includes("last-tab"));
   assert.ok(row(r, "tP").protections.includes("last-visible-tab"));
   assert.equal(row(r, "tQ").candidate, true, "a settled tab beside a visible one may be listed");
@@ -356,12 +360,13 @@ test("last tab and last visible tab are protected; settled tabs count in the ros
   assert.equal(row(r, "tV").actionable, true);
 });
 
-// ---------- read-only by default ----------
+// ---------- read-only until a countdown runs out ----------
 
-test("report-only passes never run commands; hc only ls/get/read; only the state file is written", async () => {
+test("before any threshold no command runs; hc only ls/get/read; exec only pgrep; only the state file is written", async () => {
   const { api } = await aged();
   assert.deepEqual(api.calls.run, []);
   assert.ok(api.calls.hc.every((a) => ["ls", "get", "read"].includes(a[0])));
+  assert.ok(api.calls.exec.every((a) => a[0] === "pgrep" && a[1] === "-P"));
   assert.ok(api.calls.writes.every((p) => p === PATH));
 });
 
@@ -390,58 +395,38 @@ test("only one destructive path: a single tab.close call site, never confirmed/k
   }
 });
 
-// ---------- settle: manual and automatic ----------
+// ---------- the one action per pass ----------
 
-test("manual settle: exact id, process preserved, one command", async () => {
+test("a due plain shell is settled instead of closed: exact id, process preserved, one command", async () => {
   const { api, now } = await aged();
-  const r = await scanAt(api, now, { request: { tabId: "tB" } });
+  const r = await scanAt(api, now);
   assert.equal(r.action.ok, true);
-  assert.deepEqual(api.calls.run, [["tab.settle", { id: "tB" }]]);
+  assert.equal(r.action.instead, "input-unproven");
+  assert.deepEqual(api.calls.run, [["tab.settle", { id: "tA" }]]);
 });
 
-test("auto-settle: off by default, at most one per pass, longest idle first", async () => {
-  const { w, api, now } = await aged();
-  await scanAt(api, now);
-  assert.deepEqual(api.calls.run, []);
-  await scanAt(api, now + SCAN_MS, { autoSettle: true });
-  assert.equal(api.calls.run.length, 1);
-  assert.equal(api.calls.run[0][0], "tab.settle");
-  // The fake's run doesn't change the world; mark it settled like Herdr would.
-  w.spaces[0].tabs.find((t) => t.id === api.calls.run[0][1].id).settled = true;
-  await scanAt(api, now + 2 * SCAN_MS, { autoSettle: true });
-  assert.equal(api.calls.run.length, 2);
-  assert.notEqual(api.calls.run[1][1].id, api.calls.run[0][1].id);
-});
-
-test("auto-settle never touches review-only, protected or under-threshold tabs", async () => {
-  const w = world();
-  w.getFails.add("t9");
-  const api = fakeApi(w);
-  await scanRange(api, T0, T0 + TH, MAX_GAP_MS);
-  await scanAt(api, T0 + TH + SCAN_MS, { autoSettle: true });
-  const b = fakeApi(world());
-  await scanRange(b, T0, T0 + 10 * SCAN_MS);
-  await scanAt(b, T0 + 11 * SCAN_MS, { autoSettle: true });
-  assert.deepEqual(api.calls.run, []);
-  assert.deepEqual(b.calls.run, []);
+test("an idle agent tab is listed but never settled or closed", async () => {
+  const { api, now } = await aged();
+  const r = await scanAt(api, now);
+  assert.equal(row(r, "tB").actionable, true);
+  assert.ok(row(r, "tB").closeBlockers.includes("agent"));
+  assert.ok(api.calls.run.every(([, a]) => a.id !== "tB"));
 });
 
 const refusals = [
-  ["under threshold", null, "tA", (api) => scanRange(api, T0, T0 + 10 * SCAN_MS), "under-threshold"],
-  ["the tab is gone", (w) => { w.spaces[0].tabs.shift(); }, "tA", null, "tab-gone"],
-  ["already settled", (w) => { w.spaces[0].tabs[0].settled = true; }, "tA", null, "already-settled"],
-  ["the tab is focused", (w) => { w.focused.tab = "tA"; }, "tA", null, "focused"],
-  ["remote", null, "box/tR", null, "remote"],
+  ["under threshold", null, (api) => scanRange(api, T0, T0 + 10 * SCAN_MS)],
+  ["the tab is gone", (w) => { w.spaces[0].tabs.shift(); }, null],
+  ["already settled", (w) => { w.spaces[0].tabs[0].settled = true; }, null],
+  ["the tab is focused", (w) => { w.focused.tab = "tA"; }, null],
 ];
-for (const [name, mutate, id, setup, why] of refusals) {
-  test(`settle refused: ${name}`, async () => {
+for (const [name, mutate, setup] of refusals) {
+  test(`no action on tA: ${name}`, async () => {
     let api, w, now;
     if (setup) { w = world(); api = fakeApi(w); await setup(api); now = T0 + 11 * SCAN_MS; }
-    else ({ w, api, now } = await aged((w) => { if (id.startsWith("box/")) addRemote(w); }));
+    else ({ w, api, now } = await aged());
     if (mutate) mutate(w);
-    const r = await scanAt(api, now, { request: { tabId: id } });
-    assert.equal(r.action.ok, false);
-    assert.equal(r.action.why, why);
+    const r = await scanAt(api, now);
+    assert.equal(r.action, null);
     assert.deepEqual(api.calls.run, []);
   });
 }
@@ -465,6 +450,7 @@ test("remote tabs: listed review-only; unsupported remote details too", async ()
   let r = await scanAt(api, now);
   assert.equal(row(r, "box/tR").candidate, true);
   assert.equal(row(r, "box/tR").actionable, false);
+  assert.ok(api.calls.run.every(([, a]) => !a.id.startsWith("box/")), "never acted on");
   w.remoteGet = false;
   r = await scanAt(api, now + SCAN_MS);
   assert.ok(row(r, "box/tR2").reviewOnly.includes("inventory-incomplete"));
@@ -482,7 +468,8 @@ for (const [name, mutate] of [
   test(`settle refused when, during the pass's awaited queries, ${name}`, async () => {
     const { w, api, now } = await aged();
     w.onHc = (args) => { if (args[0] === "read" && args[1] === "t9") { mutate(w); w.onHc = null; } };
-    const r = await scanAt(api, now, { request: { tabId: "tA" } });
+    const r = await scanAt(api, now);
+    assert.equal(r.action.tabId, "tA");
     assert.equal(r.action.ok, false);
     assert.equal(r.action.why, "moved");
     assert.deepEqual(api.calls.run, []);
@@ -493,7 +480,7 @@ test("settle refused when compare-and-swap is lost", async () => {
   const { api, now } = await aged();
   const realRead = api.readTextFile;
   api.readTextFile = async (p) => { const t = await realRead(p); api.files.set(p, t + " "); return t; };
-  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  const r = await scanAt(api, now);
   assert.equal(r.saved, false);
   assert.equal(r.action.why, "state-not-saved");
   assert.deepEqual(api.calls.run, []);
@@ -504,7 +491,7 @@ test("settle refused when the observation is stale by the time of the command", 
   const seq = [now, now + 1000];
   let i = 0;
   const clock = () => (i < seq.length ? seq[i++] : now + MAX_PASS_MS + 1);
-  const r = await pass(api, { owner: OWNER, path: PATH, clock, request: { tabId: "tA" } });
+  const r = await pass(api, { owner: OWNER, path: PATH, clock });
   assert.equal(r.action.why, "observation-stale");
   assert.deepEqual(api.calls.run, []);
 });
@@ -514,9 +501,9 @@ test("a live foreign lease makes the pass passive and refuses actions", async ()
   const s = parseState(api.files.get(PATH)).state;
   s.lease = { owner: "copy-other", until: now + 10 * SCAN_MS };
   api.files.set(PATH, serializeState(s));
-  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  const r = await scanAt(api, now);
   assert.equal(r.passive, true);
-  assert.equal(r.action.why, "another-observer");
+  assert.equal(r.action, null);
   assert.deepEqual(api.calls.run, []);
 });
 
@@ -532,7 +519,7 @@ test("observe is pure: prior state is not mutated", () => {
 async function settleWithHook(hook) {
   const { w, api, now } = await aged();
   hook(w, api);
-  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  const r = await scanAt(api, now);
   return { r, api, w };
 }
 const duringRead = (mutate) => (w) => {
@@ -572,33 +559,26 @@ test("settle refused when the observation is invalidated after it was saved", as
     api.files.set(p, serializeState({ ...s, tabs: {}, lastScan: null })); // a concurrent invalidation
     api.writeTextFile = real;
   };
-  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  const r = await scanAt(api, now);
   assert.equal(r.action.why, "state-changed");
   assert.deepEqual(api.calls.run, []);
 });
 
 test("positive control: unrelated Core churn (another terminal's turn) does not block a settle", async () => {
-  const { r, api } = await settleWithHook(duringRead((w) => { w.core[2].turn = 42; }));
+  const { w, api, now } = await aged();
+  duringRead((w) => { w.core[2].turn = 42; })(w, api);
+  api.calls.hc.length = 0;
+  const r = await scanAt(api, now);
   assert.equal(r.action.ok, true);
   assert.deepEqual(api.calls.run, [["tab.settle", { id: "tA" }]]);
-  const i = api.calls.hc.findLastIndex((a) => a[0] === "read");
-  const tail = api.calls.hc.slice(i + 1).map((a) => a[0]);
-  assert.deepEqual(tail, ["ls", "get", "get", "get"], "fresh ls + get after the screen reads");
+  assert.equal(api.calls.hc.filter((a) => a[0] === "ls").length, 3, "the snapshot's ls, then two fresh ones");
 });
 
 test("unrelated inconsistent Core record makes local tabs review-only (parent possibly unknown)", async () => {
   const { api, now } = await aged((w) => { w.core[2].labels["herdr.tab"] = "tZ"; });
-  const r = await scanAt(api, now, { request: { tabId: "tA" } });
+  const r = await scanAt(api, now);
   assert.ok(row(r, "tA").reviewOnly.includes("inventory-incomplete"));
-  assert.equal(r.action.ok, false);
-  assert.deepEqual(api.calls.run, []);
-});
-
-test("switching to report-only while an action pass is in flight stops the settle", async () => {
-  const { api, now } = await aged();
-  let n = 0;
-  const r = await scanAt(api, now, { request: { tabId: "tA" }, allowed: () => n++ === 0 });
-  assert.equal(r.action.why, "mode-changed");
+  assert.equal(r.action, null);
   assert.deepEqual(api.calls.run, []);
 });
 
@@ -623,14 +603,15 @@ for (const [name, setup] of failures) {
     const { w, api, now } = await aged();
     const memory = {};
     await pass(api, { owner: OWNER, path: PATH, clock: () => now, memory });
+    api.calls.run.length = 0; // that pass settled tA; none may follow the failure
     const [clk, restore] = setup(api, w, now + SCAN_MS);
     const bad = await pass(api, { owner: OWNER, path: PATH, clock: typeof clk === "function" ? clk : () => clk, memory });
     assert.ok(bad.error);
     restore();
-    const r = await pass(api, { owner: OWNER, path: PATH, clock: () => now + 2 * SCAN_MS, memory, request: { tabId: "tA" } });
+    const r = await pass(api, { owner: OWNER, path: PATH, clock: () => now + 2 * SCAN_MS, memory });
     assert.equal(r.globalReset, "previous-pass-failed");
     assert.equal(row(r, "tA").idleMs, 0);
-    assert.equal(r.action.ok, false);
+    assert.equal(r.action, null);
     // A different copy (or a restart) also restarts: continuity was cleared on disk.
     const other = await pass(api, { owner: OWNER, path: PATH, clock: () => now + 3 * SCAN_MS, memory: {} });
     assert.equal(row(other, "tA").idleMs, SCAN_MS);
@@ -639,7 +620,9 @@ for (const [name, setup] of failures) {
 }
 
 test("if clearing continuity on disk fails, the same copy still restarts; a fresh copy within 150 s does not", async () => {
-  const { api, now } = await aged();
+  const { api, now: due } = await aged();
+  await scanAt(api, due); // the last saved sample is well past the threshold
+  const now = due + SCAN_MS;
   const memory = {};
   const realSpaces = api.spaces, realWrite = api.writeTextFile;
   api.spaces = () => { throw new Error("x"); };

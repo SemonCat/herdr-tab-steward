@@ -15,6 +15,11 @@ export const SCAN_MS = 60 * 1000;
 export const MAX_GAP_MS = 150 * 1000;
 // A single pass slower than this is discarded: its data is too old to act on.
 export const MAX_PASS_MS = 30 * 1000;
+// How long a pass's observer lease lasts. One scan short of MAX_GAP_MS, so a
+// copy that takes over (a reload or an upgrade gives the panel a new owner)
+// makes its first pass, at its 60 s cadence, still inside the gap limit and
+// keeps the clocks. The live owner renews it every pass, well before it ends.
+export const LEASE_MS = MAX_GAP_MS - SCAN_MS;
 export const STATE_VERSION = 1;
 const IDLE_STATUSES = new Set([null, undefined, "", "idle"]);
 
@@ -39,9 +44,10 @@ export function programName(argv0) {
   const base = argv0.slice(argv0.lastIndexOf("/") + 1).replace(/^-/, "");
   return base || null;
 }
-// The legacy per-terminal markers (Core labels). `herdr.disposable=1` is what
-// a legacy ("labeled") arm closes; any other present value is an explicit
-// opt-out that every arm respects.
+// The legacy per-terminal markers (Core labels). They never enroll a tab:
+// every unpinned tab counts down without them. `herdr.disposable` with any
+// value but "1" is an explicit opt-out; `herdr.disposable=1` only makes its
+// `herdr.disposable.prompt` count as prompt evidence.
 export const DISPOSABLE_LABEL = "herdr.disposable";
 export const DISPOSABLE_VALUE = "1";
 export const PROMPT_LABEL = "herdr.disposable.prompt";
@@ -49,23 +55,22 @@ export const PROMPT_LABEL = "herdr.disposable.prompt";
 // nothing typed. Never needed for eligibility or the countdown; without it
 // only the final close is held back with "input-unproven" (closeBlockers).
 export const IDLE_PROMPT_LABEL = "herdr.idle.prompt";
-// Close scopes. "labeled" is the legacy arm (`autoClose: true`, old hand
-// arms): only terminals labelled herdr.disposable=1, with the old countdown
-// that runs only while every gate holds. "unpinned" (`autoClose: "unpinned"`,
-// new hand arms): every tab counts down unless exempt.
-export const SCOPES = ["labeled", "unpinned"];
-// Under "unpinned", these stop a tab's close countdown altogether while they
+// These stop a tab's close countdown altogether while they
 // hold; when they lift, the countdown starts over from zero. Everything else
 // is checked only when the countdown has run out and again, fresh, at action time.
 export const COUNTDOWN_EXEMPT = ["pinned", "last-tab", "last-visible-tab"];
-// The only final exception an armed pass may answer with a reversible settle
+// The only final exception a pass may answer with a reversible settle
 // instead of a close: an otherwise closable local shell whose input state the
 // platform can't show. A suspected draft or any workload gets nothing.
 export const SETTLE_INSTEAD = "input-unproven";
-// Saved "unpinned" close clocks carry this tag with their arm, so they never
-// match a legacy arm's clocks (or the interim builds' untagged-scope ones).
-// Legacy "labeled" arms keep the bare arm signature, as before.
+// Saved close clocks carry this tag (state.armSig). Earlier builds saved
+// "cd2|unpinned|<arm>" for an armed unpinned install, counted exactly as now,
+// so those clocks carry over. Anything else saved (no arm: null; the legacy
+// labelled arm: a bare signature) was never this countdown and starts over.
 export const COUNTDOWN_TAG = "cd2|unpinned";
+export function countdownContinues(saved) {
+  return saved === COUNTDOWN_TAG || (typeof saved === "string" && saved.startsWith(`${COUNTDOWN_TAG}|`));
+}
 
 // From one terminal's labels: an explicit opt-out (a disposable label present
 // with any value but "1"), the legacy designation, and the prompt evidence.
@@ -130,10 +135,10 @@ export function parseState(text) {
     if (r.closeFirst != null && !(Number.isFinite(r.closeFirst) && r.closeFirst >= r.first && r.closeFirst <= r.last)) delete r.closeFirst;
   }
   if (!Number.isFinite(v.thresholdMs)) v.thresholdMs = null;
-  // Which arm the saved close clocks belong to; anything else means "not this one".
+  // Which countdown the saved close clocks belong to (see countdownContinues).
   if (typeof v.armSig !== "string") v.armSig = null;
   // Close attempts already reserved for a tab id: { <tab id>: <epoch ms> }.
-  // Outlives clock resets and arm changes on purpose; a lost or unreadable
+  // Outlives clock resets and upgrades on purpose; a lost or unreadable
   // entry must suppress a close, never permit one.
   const tried = v.closeTried;
   v.closeTried = {};
@@ -244,8 +249,8 @@ export function describeTab(snap, space, tab) {
 
   return {
     id: tab.id, spaceId: space.id, name: tab.name, spaceName: space.name, settled: !!tab.settled,
-    // optOut is not a protection: settling by hand or in Auto-settle mode is
-    // unaffected. It only keeps auto-close (and its settle-instead) away.
+    // optOut is not a protection (the tab's idle clock and listing are
+    // unaffected). It keeps the close and its settle-instead away.
     local, kind, optOut, protections: [...new Set(protections)], activity: [...new Set(activity)],
     incomplete: [...new Set(incomplete)], reviewOnly: [...new Set(reviewOnly)],
     members: [...members], descendants: [...descendants],
@@ -297,23 +302,12 @@ export function observe(prev, snap, now, opts = {}) {
   return { state, rows, globalReset };
 }
 
-// Why a row can't be settled right now, or null if it can.
-export function settleBlocker(row) {
-  if (!row) return "tab-gone";
-  if (row.settled) return "already-settled";
-  if (row.actionable) return null;
-  if (row.protections.length) return row.protections[0];
-  if (!row.candidate) return row.idleMs === 0 && row.reset ? row.reset : "under-threshold";
-  return row.reviewOnly[0] ?? "review-only";
-}
-
 // Why a counted-down tab may not be closed after all, from one snapshot. These
 // are final exceptions, not eligibility: the countdown runs regardless (unless
 // exempt), and the reason is shown. Empty means every gate holds; closing also
-// needs a candidate whose close clock (armed time) reached the threshold, and
-// the adapter re-proves each gate fresh. Under the legacy "labeled" scope the
-// root must also carry herdr.disposable=1.
-export function closeBlockers(snap, row, scope = "labeled") {
+// needs a candidate whose close clock (counted time) reached the threshold, and
+// the adapter re-proves each gate fresh.
+export function closeBlockers(snap, row) {
   const out = [];
   if (row.optOut) out.push("opted-out");
   // Not "is a candidate yet": the close clock may run alongside the idle clock.
@@ -327,15 +321,14 @@ export function closeBlockers(snap, row, scope = "labeled") {
   const t = addr ? snap.terminals.get(addr) : null;
   if (!t || addr.includes("/")) { out.push("terminal-unverified"); return [...new Set(out)]; }
   if (t.detail !== "ok" || t.state !== "live" || !t.proc) out.push("terminal-unverified");
-  if (scope !== "unpinned" && !t.disposable) out.push("not-designated");
   if (t.pinned) out.push("pinned");
   if (t.reported || t.status != null) out.push("reports-status");
   if (t.proc) {
     if (t.proc.fgPid !== t.proc.pid) out.push("foreground-job");
     if (!SHELLS.has(t.proc.fgName) || programName(t.proc.argv0) !== t.proc.fgName) out.push("not-a-plain-shell");
   }
-  // Designated roots are probed (and fingerprinted) on every pass, as
-  // before; other plain shells only while an "unpinned" arm asks for it.
+  // Designated roots are probed and fingerprinted, as before; every other
+  // local plain shell is probed without a fingerprint (see collect).
   const kids = snap.children?.has(addr) ? snap.children.get(addr) : snap.probed?.get(addr);
   if (kids !== false) out.push(kids === true ? "child-processes" : "children-unknown");
   // Herdr exposes no draft, cursor or last-key fact, and a bare prompt sigil
@@ -345,7 +338,7 @@ export function closeBlockers(snap, row, scope = "labeled") {
   return [...new Set(out)];
 }
 
-// Why a row's close countdown does not run at all under "unpinned", or null
+// Why a row's close countdown does not run at all, or null
 // if it runs: a pin, the last (or last unsettled) tab, an explicit opt-out,
 // or a close already attempted. Every other tab counts down, and its final
 // exceptions are shown, not hidden. While exempt the clock is dropped, so

@@ -1,22 +1,19 @@
 // Tab Steward adapter: reads Herdr and herdr-core through an injected `api`
 // object (the real `herdr` module in main.js, fakes in tests) and turns them
 // into the normalized snapshot policy.js works on. The only commands it ever
-// runs are `tab.settle` and (armed auto-close only) `tab.close`, each on one
-// exact tab id, from pass(). An armed pass may settle instead of closing when
-// the only thing missing is proof of the shell's input state; that settle is
-// re-proved fresh like a close, minus the prompt proof and the reservation.
+// runs are `tab.close` and `tab.settle`, each on one exact tab id, from pass().
+// A pass settles instead of closing when the only thing missing is proof of
+// the shell's input state; that settle is re-proved fresh like a close, minus
+// the prompt proof and the reservation.
 import {
-  MAX_GAP_MS, MAX_PASS_MS, opaque, freshState, parseState, serializeState,
-  leaseHeldByOther, observe, settleBlocker, closeBlockers, promptMatches, idleThreshold,
-  countdownExempt, byCountdown, SHELLS, SETTLE_INSTEAD, COUNTDOWN_TAG, SCAN_MS, programName,
+  MAX_GAP_MS, MAX_PASS_MS, LEASE_MS, opaque, freshState, parseState, serializeState,
+  leaseHeldByOther, observe, closeBlockers, promptMatches, idleThreshold,
+  countdownExempt, countdownContinues, byCountdown, SHELLS, SETTLE_INSTEAD, COUNTDOWN_TAG, SCAN_MS, programName,
   opted, designated, promptEvidence,
 } from "./policy.js";
 
 export const STATE_FILE = "mods/tab-steward/.state.json";
-// Canary installs keep separate files so a dry run never primes a live close.
-export const CANARY_STATE_FILE = "mods/tab-steward/.canary-state.json";
-export const CANARY_PROOF_FILE = "mods/tab-steward/.canary.json";
-// An active install with props.monitor === true keeps the same proof, separate file.
+// props.monitor === true keeps a small health proof in this file.
 export const MONITOR_PROOF_FILE = "mods/tab-steward/.monitor.json";
 const CONCURRENCY = 4;
 const SCREEN_CAP = 96;
@@ -117,11 +114,11 @@ async function readApp(api) {
   };
 }
 
-// probeShells: also pgrep every local plain-shell pane root (an "unpinned"
-// arm needs it). Those results gate a close but are not fingerprinted, so
-// arming or disarming never restarts an idle clock; unarmed and legacy
-// installs probe only designated roots, exactly as before.
-export async function collect(api, salt, { probeShells = false } = {}) {
+// Also pgreps every local plain-shell pane root. Designated roots' results
+// are fingerprinted, as they always were; the others gate a close and drive
+// the close clock (closeKids) but not the idle fingerprint, so upgrading
+// from a build that didn't probe them never restarts an idle clock.
+export async function collect(api, salt) {
   const raw = await readApp(api);
   if (!Array.isArray(raw.spaces)) return { fatal: "spaces-unavailable" };
   if (!Array.isArray(raw.panes)) return { fatal: "panes-unavailable" };
@@ -225,9 +222,9 @@ export async function collect(api, salt, { probeShells = false } = {}) {
   // Designated roots: are there processes under them? (Fingerprinted.)
   const marked = [...terminals.values()].filter((t) => t.disposable && t.state === "live" && Number.isInteger(t.proc?.pid));
   await pool(marked, CONCURRENCY, async (t) => { children.set(t.address, await hasChildren(api, t.proc.pid)); });
-  // Armed "unpinned" only: every other local plain-shell pane root too.
+  // Every other local plain-shell pane root too (not fingerprinted).
   const probed = new Map();
-  const shells = !probeShells ? [] : [...new Set(targets)].slice(0, SCREEN_CAP).map((a) => terminals.get(a))
+  const shells = [...new Set(targets)].slice(0, SCREEN_CAP).map((a) => terminals.get(a))
     .filter((t) => t && !children.has(t.address) && !machinePrefix(t.address) && t.detail === "ok" && t.state === "live" &&
       Number.isInteger(t.proc?.pid) && t.proc.fgPid === t.proc.pid && SHELLS.has(t.proc.fgName));
   await pool(shells, CONCURRENCY, async (t) => { probed.set(t.address, await hasChildren(api, t.proc.pid)); });
@@ -292,69 +289,48 @@ async function save(api, path, state, expected) {
   try { await api.writeTextFile(path, serializeState(state), expected); return true; } catch { return false; }
 }
 
-// One observation pass, optionally followed by at most one action:
-//   request: { tabId }  — the person clicked Settle on this exact tab
-//   closeArmed: true    — run close countdowns, then close the eligible tab
-//                         with the longest countdown, if any; under "unpinned"
-//                         otherwise settle one whose only exception is
-//                         input-unproven (reversible; authorized by the arm)
-//   scope: "labeled"    — the legacy arm: only herdr.disposable=1 terminals,
-//                         countdown only while every gate holds (the default)
-//          "unpinned"   — every tab counts down unless exempt
-//   autoSettle: true    — otherwise settle the longest-idle actionable tab, if any
-//   canary: true        — forced report-only: no action at all, plus a proof file
-//   armSig: string      — which arm the close clocks belong to; a different one
-//                         (re-arm, a new armId, a layout change) restarts them,
-//                         even if no pass was observed while disarmed
-//   memory: {}          — kept by the caller across passes (failure flag, close
-//                         attempts, settle-instead backoff)
-//   allowed: (kind) => bool — read right before a command (mode still permits it)
+// One observation pass, followed by at most one action. Every unpinned tab
+// counts down; when a countdown runs out the pass closes the eligible tab
+// with the longest countdown, if any, or else settles one whose only
+// exception is input-unproven (reversible).
+//   memory: {}  — kept by the caller across passes (failure flag, close
+//                 attempts, settle-instead backoff)
 // A failed pass (Herdr data unavailable, clock backwards, too slow) breaks
 // continuity: the next good pass restarts every clock, even within 150 s.
 // Any action needs this pass's observation saved (CAS) and a fresh Core and
-// App read that match it; a close, and a settle-instead, also re-prove the
-// shell gates fresh (only a close needs the prompt proof and a reservation).
-// The proof file (canary or monitor) is written once per pass, after the pass
-// has finished, so it can record what the action actually did.
+// App read that match it, and re-proves the shell gates fresh (only a close
+// needs the prompt proof and a reservation).
+// The proof file (monitor) is written once per pass, after the pass has
+// finished, so it can record what the action actually did.
 export async function pass(api, options) {
   const r = await runPass(api, options);
-  const { write = true, proofPath = null, canary = false, closeArmed = false } = options;
+  const { write = true, proofPath = null } = options;
   if (write && proofPath && !r.passive) {
-    // `armed` is the effective arm, which stays true on a manual settle pass
-    // (where closeArmed is false only because this pass is doing something else).
-    const armed = !canary && (options.armed ?? closeArmed) === true;
     r.proof = await recordProof(api, proofPath, {
-      t0: r.t0, rows: r.rows, saved: r.saved, error: r.error ?? null, threshold: r.threshold,
-      canary, armed, action: r.action,
+      t0: r.t0, rows: r.rows, saved: r.saved, error: r.error ?? null, threshold: r.threshold, action: r.action,
     });
   }
   return r;
 }
 
-export async function runPass(api, {
-  owner, path, clock, thresholdMs, write = true, request = null, autoSettle = false, closeArmed = false,
-  canary = false, proofPath = null, armSig = null, scope = "labeled", memory = {}, allowed = () => true, log = () => {},
-}) {
+export async function runPass(api, { owner, path, clock, thresholdMs, write = true, memory = {}, log = () => {} }) {
   const threshold = idleThreshold(thresholdMs);
-  if (canary) { autoSettle = false; closeArmed = false; }
-  const wide = closeArmed && scope === "unpinned";
   const loaded = await loadState(api, path);
   const t0 = clock();
   const prev = loaded.state ?? freshState(t0, opaque(String(Math.random()), String(t0)));
   const base = { rows: [], problem: loaded.problem, action: null, t0, threshold };
-  const refuse = (why) => (request ? done(log, "settle", request.tabId, { ok: false, why }) : null);
-  if (leaseHeldByOther(prev, owner, t0)) return { ...base, passive: true, action: refuse("another-observer") };
+  if (leaseHeldByOther(prev, owner, t0)) return { ...base, passive: true };
 
   const fail = async (why) => {
     memory.resetPending = true;
     // Best effort: clear continuity on disk too, only from the text we read (CAS).
     if (write && loaded.state) {
-      const cleared = { ...prev, tabs: {}, lastScan: null, lease: { owner, until: t0 + MAX_GAP_MS } };
+      const cleared = { ...prev, tabs: {}, lastScan: null, lease: { owner, until: t0 + LEASE_MS } };
       await save(api, path, cleared, loaded.text);
     }
-    return { ...base, error: why, action: refuse(canary ? "canary" : why) };
+    return { ...base, error: why };
   };
-  const snap = await collect(api, prev.salt, { probeShells: wide });
+  const snap = await collect(api, prev.salt);
   if (snap.fatal) return fail(snap.fatal);
   const t1 = clock();
   if (t1 < t0) return fail("clock-backwards");
@@ -366,83 +342,65 @@ export async function runPass(api, {
   const { state, rows } = observed;
   const globalReset = memory.resetPending ? "previous-pass-failed" : observed.globalReset;
 
-  // The close countdown has its own clock: it starts only while auto-close is
-  // armed, so arming never spends time observed before it. It shares the idle
-  // record, so anything that restarts the idle clock (activity, a change, a
-  // gap, a failed pass) restarts it too.
-  //   "labeled" (legacy): runs only while every close gate holds, exactly as
-  //     before, under the bare arm signature, so an upgrade keeps its clocks.
-  //   "unpinned": needs no label; runs unless exempt (pin, last or last
-  //     unsettled tab, opt-out, attempted), and a change in the root's
-  //     probed children restarts it (those probes aren't fingerprinted).
-  // A different arm than the saved clocks belong to starts them over at t0,
-  // exactly as a first arm would: re-arming never inherits earlier armed time,
-  // even when nothing was observed in between. Scopes never share clocks.
-  const armKey = !closeArmed ? null : wide ? `${COUNTDOWN_TAG}|${armSig ?? ""}` : armSig ?? null;
-  const armChanged = closeArmed && (state.armSig ?? null) !== armKey;
-  state.armSig = armKey;
+  // The close countdown has its own clock on the idle record, so anything
+  // that restarts the idle clock (activity, a change, a gap, a failed pass)
+  // restarts it too. It needs no label and runs unless exempt (pin, last or
+  // last unsettled tab, opt-out, attempted); a change in the root's probed
+  // children restarts it (those probes aren't fingerprinted).
+  // Upgrade: clocks saved under an earlier build's unpinned arm keep their
+  // time; any other saved state (never armed, or the legacy labelled arm)
+  // starts every countdown at t0, so nothing observed before can close a tab.
+  const carried = countdownContinues(state.armSig);
+  state.armSig = COUNTDOWN_TAG;
   for (const r of rows) {
     const rec = state.tabs[r.id];
-    r.closeBlockers = closeBlockers(snap, r, wide ? "unpinned" : "labeled");
+    r.closeBlockers = closeBlockers(snap, r);
     // A close already reserved for this tab is never offered again, whatever
-    // the clocks say: the reservation outlives resets, re-arms and reloads.
+    // the clocks say: the reservation outlives resets and reloads.
     if (state.closeTried[r.id] != null) r.closeBlockers.push("close-attempted");
-    r.closeExempt = !closeArmed ? null : wide ? countdownExempt(r, state.closeTried)
-      : r.closeBlockers.includes("not-designated") ? "not-designated" : null;
-    const runs = closeArmed && (wide ? !r.closeExempt : !r.closeBlockers.length);
+    r.closeExempt = countdownExempt(r, state.closeTried);
     const root = r.paneTerms[0];
-    const kids = wide ? String(snap.children.has(root) ? snap.children.get(root) : snap.probed.get(root) ?? null) : null;
-    if (runs) {
-      if (armChanged || (wide && rec.closeFirst != null && rec.closeKids !== kids)) rec.closeFirst = t0; else rec.closeFirst ??= t0;
-      if (wide) rec.closeKids = kids; else delete rec.closeKids;
+    const kids = String(snap.children.has(root) ? snap.children.get(root) : snap.probed.get(root) ?? null);
+    if (!r.closeExempt) {
+      if (!carried || (rec.closeFirst != null && rec.closeKids !== kids)) rec.closeFirst = t0; else rec.closeFirst ??= t0;
+      rec.closeKids = kids;
     } else { delete rec.closeFirst; delete rec.closeKids; }
     r.countdown = rec.closeFirst != null;
     r.closeIdleMs = r.countdown ? t0 - rec.closeFirst : 0;
     const due = r.countdown && r.closeIdleMs >= threshold;
     r.closeEligible = due && r.actionable && !r.closeBlockers.length;
-    r.settleInstead = wide && due && r.actionable && !r.settled && r.closeBlockers.length === 1 && r.closeBlockers[0] === SETTLE_INSTEAD;
+    r.settleInstead = due && r.actionable && !r.settled && r.closeBlockers.length === 1 && r.closeBlockers[0] === SETTLE_INSTEAD;
   }
-  state.lease = { owner, until: t0 + MAX_GAP_MS };
+  state.lease = { owner, until: t0 + LEASE_MS };
   const savedText = serializeState(state);
   const saved = write ? await save(api, path, state, loaded.text) : false;
   if (saved) memory.resetPending = false;
   const result = { rows, state, saved, globalReset, problem: loaded.problem, action: null, t0, threshold };
 
-  // `instead`: a settle the close arm authorizes, in place of a close the
-  // platform can't make safe. It goes through every settle check below and
-  // also re-proves the close's root, children, screen and last-tab facts.
-  let target = null, kind = "settle", instead = false;
-  if (request) target = rows.find((r) => r.id === request.tabId) ?? { missing: request.tabId };
-  else {
-    const attempted = memory.attempted ?? new Set();
-    // Settle-instead backoff, per copy: after each attempt a tab waits
-    // 2, 4 … 64 scan intervals before it is chosen again, so one that keeps
-    // being refused can't take every pass from the other tabs or from
-    // Auto-settle. Entries go when the tab stops being a settle-instead.
-    const backoff = (memory.backoff ??= new Map());
-    for (const id of [...backoff.keys()]) if (!rows.some((r) => r.id === id && r.settleInstead)) backoff.delete(id);
-    if (closeArmed) {
-      target = rows.filter((r) => r.closeEligible && !attempted.has(r.id)).sort(byCountdown)[0] ?? null;
-      if (target) kind = "close";
-      else if ((target = rows.filter((r) => r.settleInstead && !(backoff.get(r.id)?.until > t0)).sort(byCountdown)[0] ?? null)) {
-        instead = true;
-        const b = backoff.get(target.id) ?? { n: 0 };
-        b.n = Math.min(b.n + 1, 6);
-        b.until = t0 + SCAN_MS * 2 ** b.n;
-        backoff.set(target.id, b);
-      }
-    }
-    // Auto-settle skips a tab backed off above, or it would take the turn back.
-    if (!target && autoSettle) target = rows.filter((r) => r.actionable && !r.settled && !(backoff.get(r.id)?.until > t0)).sort((a, b) => b.idleMs - a.idleMs)[0] ?? null;
+  // A close if one is eligible, else a settle in place of a close the
+  // platform can't make safe (`instead`). Both re-prove the root, children,
+  // screen and last-tab facts below.
+  let kind = "close", instead = false;
+  const attempted = memory.attempted ?? new Set();
+  // Settle-instead backoff, per copy: after each attempt a tab waits
+  // 2, 4 … 64 scan intervals before it is chosen again, so one that keeps
+  // being refused can't take every pass from the other tabs. Entries go
+  // when the tab stops being a settle-instead.
+  const backoff = (memory.backoff ??= new Map());
+  for (const id of [...backoff.keys()]) if (!rows.some((r) => r.id === id && r.settleInstead)) backoff.delete(id);
+  let target = rows.filter((r) => r.closeEligible && !attempted.has(r.id)).sort(byCountdown)[0] ?? null;
+  if (!target && (target = rows.filter((r) => r.settleInstead && !(backoff.get(r.id)?.until > t0)).sort(byCountdown)[0] ?? null)) {
+    kind = "settle";
+    instead = true;
+    const b = backoff.get(target.id) ?? { n: 0 };
+    b.n = Math.min(b.n + 1, 6);
+    b.until = t0 + SCAN_MS * 2 ** b.n;
+    backoff.set(target.id, b);
   }
-  const gate = instead ? "close" : kind;
   if (!target) return result;
-  const tabId = target.missing ?? target.id;
+  const tabId = target.id;
   const stop = (why) => { result.action = done(log, kind, tabId, { ok: false, why, ...(instead ? { instead: SETTLE_INSTEAD } : {}) }); return result; };
-  if (canary) return stop("canary");
   if (!saved) return stop("state-not-saved");
-  if (kind === "settle") { const why = settleBlocker(target.missing ? null : target); if (why) return stop(why); }
-  if (!allowed(gate)) return stop("mode-changed");
 
   // Core last look: exact local row set, pins, parents, tab labels, and the
   // target's own processes, statuses, argv and labels must match this pass.
@@ -455,60 +413,53 @@ export async function runPass(api, {
   // no foreground job, no children and an unchanged screen. Both re-prove that
   // from fresh reads, not from the snapshot. Only a close also needs the
   // prompt proof: a settle-instead exists exactly because there is none.
-  const proving = kind === "close" || instead;
-  let root = null;
-  if (proving) {
-    root = target.paneTerms[0];
-    const d = fc.details.get(root)?.d;
-    const term = snap.terminals.get(root);
-    if (!d || !rootGate(d, wide)) return stop("root-gate");
-    const sc = await readScreen(api, root, prev.salt, kind === "close" ? promptEvidence(d.labels) : null);
-    if (!sc || sc.hash !== snap.screens.get(root)) return stop("screen-changed");
-    if (kind === "close" && !sc.prompt) return stop("prompt-mismatch");
-    const kids = await hasChildren(api, d.pid);
-    if (kids !== false) return stop(kids ? "child-processes" : "children-unknown");
-    if (kind === "close" && (!term?.promptLabel || promptEvidence(d.labels) == null)) return stop("input-unproven");
-  }
+  const root = target.paneTerms[0];
+  const d = fc.details.get(root)?.d;
+  const term = snap.terminals.get(root);
+  if (!d || !rootGate(d)) return stop("root-gate");
+  const sc = await readScreen(api, root, prev.salt, kind === "close" ? promptEvidence(d.labels) : null);
+  if (!sc || sc.hash !== snap.screens.get(root)) return stop("screen-changed");
+  if (kind === "close" && !sc.prompt) return stop("prompt-mismatch");
+  const kids = await hasChildren(api, d.pid);
+  if (kids !== false) return stop(kids ? "child-processes" : "children-unknown");
+  if (kind === "close" && (!term?.promptLabel || promptEvidence(d.labels) == null)) return stop("input-unproven");
   // Nobody invalidated or advanced the observation since we saved it.
   if ((await loadState(api, path)).text !== savedText) return stop("state-changed");
 
-  if (proving) {
-    // Each slow preflight above (screen read, pgrep, state read) leaves a
-    // window in which a Core-only pin, a changed label, a foreground job or a
-    // new child could arrive, none of which the synchronous App check below
-    // can see. Re-prove the Core facts and the children last, after the slow
-    // awaits. This narrows that window; it is not an atomic compare-and-act.
-    const fc2 = await freshCore(api);
-    if (!fc2) return stop("core-inventory-incomplete");
-    if (coreView(fc2.keys, fc2.details, focus) !== coreView(snap.core.keys, snap.core.details, focus)) return stop("core-moved");
-    const d2 = fc2.details.get(root)?.d;
-    if (!d2 || !rootGate(d2, wide)) return stop("root-gate");
-    const kids2 = await hasChildren(api, d2.pid);
-    if (kids2 !== false) return stop(kids2 ? "child-processes" : "children-unknown");
+  // Each slow preflight above (screen read, pgrep, state read) leaves a
+  // window in which a Core-only pin, a changed label, a foreground job or a
+  // new child could arrive, none of which the synchronous App check below
+  // can see. Re-prove the Core facts and the children last, after the slow
+  // awaits. This narrows that window; it is not an atomic compare-and-act.
+  const fc2 = await freshCore(api);
+  if (!fc2) return stop("core-inventory-incomplete");
+  if (coreView(fc2.keys, fc2.details, focus) !== coreView(snap.core.keys, snap.core.details, focus)) return stop("core-moved");
+  const d2 = fc2.details.get(root)?.d;
+  if (!d2 || !rootGate(d2)) return stop("root-gate");
+  const kids2 = await hasChildren(api, d2.pid);
+  if (kids2 !== false) return stop(kids2 ? "child-processes" : "children-unknown");
 
-    // Close only: reserve the attempt (CAS) before anything can issue the
-    // command, so an ambiguous outcome — or a crash between the command and
-    // its verification — can never be retried, by this copy or by one started
-    // later. Reserving this early can only suppress a close; it never relaxes
-    // a protection. A settle is reversible and reserves nothing.
-    if (kind === "close") {
-      const reserved = { ...state, closeTried: { ...state.closeTried, [tabId]: t1 } };
-      if (!(await save(api, path, reserved, savedText))) return stop("reservation-failed");
-      state.closeTried[tabId] = t1;
-    }
-
-    // The last await before the command: prove the screen once more, so
-    // input or output during the Core recheck, the second pgrep or the
-    // reservation write still aborts.
-    const sc2 = await readScreen(api, root, prev.salt, kind === "close" ? promptEvidence(d2.labels) : null);
-    if (!sc2 || sc2.hash !== snap.screens.get(root)) return stop("screen-changed");
-    if (kind === "close" && !sc2.prompt) return stop("prompt-mismatch");
+  // Close only: reserve the attempt (CAS) before anything can issue the
+  // command, so an ambiguous outcome — or a crash between the command and
+  // its verification — can never be retried, by this copy or by one started
+  // later. Reserving this early can only suppress a close; it never relaxes
+  // a protection. A settle is reversible and reserves nothing.
+  if (kind === "close") {
+    const reserved = { ...state, closeTried: { ...state.closeTried, [tabId]: t1 } };
+    if (!(await save(api, path, reserved, savedText))) return stop("reservation-failed");
+    state.closeTried[tabId] = t1;
   }
+
+  // The last await before the command: prove the screen once more, so
+  // input or output during the Core recheck, the second pgrep or the
+  // reservation write still aborts.
+  const sc2 = await readScreen(api, root, prev.salt, kind === "close" ? promptEvidence(d2.labels) : null);
+  if (!sc2 || sc2.hash !== snap.screens.get(root)) return stop("screen-changed");
+  if (kind === "close" && !sc2.prompt) return stop("prompt-mismatch");
 
   // Final look, with no await between it and the command.
   const t2 = clock();
   if (t2 < t0 || t2 - t0 > MAX_PASS_MS) return stop("observation-stale");
-  if (!allowed(gate)) return stop("mode-changed");
   let fresh;
   try {
     fresh = { spaces: api.spaces(), panes: api.panes(), agents: api.agents(), terminals: api.terminals(), focused: api.focused() };
@@ -516,14 +467,12 @@ export async function runPass(api, {
     return stop("app-unavailable");
   }
   if (appCheck(fresh, tabId) !== appCheck(snap.raw, tabId)) return stop("moved");
-  if (proving) {
-    const space = (Array.isArray(fresh.spaces) ? fresh.spaces : []).find((s) => (s?.tabs ?? []).some((t) => t?.id === tabId));
-    const others = (space?.tabs ?? []).filter((t) => t?.id !== tabId);
-    if (!others.length) return stop("last-tab");
-    if (!others.some((t) => !t.settled)) return stop("last-visible-tab");
-    // One close attempt per tab per copy: an ambiguous outcome is never retried.
-    if (kind === "close") (memory.attempted ??= new Set()).add(tabId);
-  }
+  const space = (Array.isArray(fresh.spaces) ? fresh.spaces : []).find((s) => (s?.tabs ?? []).some((t) => t?.id === tabId));
+  const others = (space?.tabs ?? []).filter((t) => t?.id !== tabId);
+  if (!others.length) return stop("last-tab");
+  if (!others.some((t) => !t.settled)) return stop("last-visible-tab");
+  // One close attempt per tab per copy: an ambiguous outcome is never retried.
+  if (kind === "close") (memory.attempted ??= new Set()).add(tabId);
   let r;
   try { r = await api.run(kind === "close" ? "tab.close" : "tab.settle", { id: tabId }); } catch { r = { error: "run-failed" }; }
   const failed = !!(r && typeof r === "object" && (r.error || r.ok === false));
@@ -544,18 +493,17 @@ export async function runPass(api, {
 }
 
 // The fresh root must still be a live, unpinned, not opted-out plain shell
-// that is its own foreground process, with name and argv0 agreeing exactly;
-// under the legacy scope (wide false) it must also still be designated.
-function rootGate(d, wide) {
+// that is its own foreground process, with name and argv0 agreeing exactly.
+function rootGate(d) {
   const fg = d.foreground;
   const argv0 = Array.isArray(d.argv) && typeof d.argv[0] === "string" ? d.argv[0] : null;
-  return d.state === "live" && isObj(d.labels) && !hasPin(d.labels) && !opted(d.labels) && (wide || designated(d.labels)) && !d.reported && word(d.status) == null && d.parent == null &&
+  return d.state === "live" && isObj(d.labels) && !hasPin(d.labels) && !opted(d.labels) && !d.reported && word(d.status) == null && d.parent == null &&
     isObj(fg) && fg.pid === d.pid && SHELLS.has(fg.name) && programName(argv0) === fg.name;
 }
 
 // ---- health proof: small, standalone, integers, times and flags only ----
-// Used by a canary (forced report-only) and by an active install with
-// props.monitor === true, which additionally reports arm and action outcomes.
+// Kept when props.monitor === true, with action outcomes. Always "active" and
+// "armed" now; both fields stay for readers of the earlier format.
 
 const PROOF_VERSION = 1;
 const COUNTERS = ["passes", "savedPasses", "unsavedPasses", "failedPasses", "slowPasses", "clockBackwardPasses",
@@ -584,15 +532,15 @@ function emptyProof() {
   return parseProof(JSON.stringify({ version: PROOF_VERSION }));
 }
 
-async function recordProof(api, proofPath, { t0, rows = null, saved = false, error = null, threshold, canary = false, armed = false, action = null }) {
+async function recordProof(api, proofPath, { t0, rows = null, saved = false, error = null, threshold, action = null }) {
   let text = null;
   try { text = await api.readTextFile(proofPath); } catch { text = null; }
   const p = parseProof(text) ?? emptyProof();
-  p.mode = canary ? "report-only-canary" : "active";
-  p.armed = armed;
+  p.mode = "active";
+  p.armed = true;
   p.thresholdMs = safeInt(threshold);
   p.passes = add(p.passes, 1);
-  if (armed) p.armedPasses = add(p.armedPasses, 1);
+  p.armedPasses = add(p.armedPasses, 1);
   if (error) {
     p.failedPasses = add(p.failedPasses, 1);
     if (error === "pass-too-slow") p.slowPasses = add(p.slowPasses, 1);
@@ -642,13 +590,6 @@ async function recordProof(api, proofPath, { t0, rows = null, saved = false, err
     } else {
       p.actionsRefused = add(p.actionsRefused, 1);
     }
-  }
-  if (canary) { // a canary never acts, whatever else happened
-    p.actionAttempts = 0;
-    p.closeAttempts = 0;
-    p.closesCompleted = 0;
-    p.actionsCompleted = 0;
-    p.armedPasses = 0;
   }
   try { await api.writeTextFile(proofPath, JSON.stringify(p, null, 1) + "\n", text); } catch { /* CAS lost: the next pass counts again */ }
   return p;

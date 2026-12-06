@@ -1,6 +1,6 @@
 // Loads mods/tab-steward/main.js with adapter.js stubbed, to inspect the
-// options one pass is given — in particular the arm it belongs to, which a
-// disarm or re-arm while the pass is in flight must not be able to change.
+// options one pass is given: the same for every install, whatever earlier
+// builds' props or stored keys say. There is no arm, mode or canary to pass.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -37,7 +37,7 @@ const STUBS = {
     export const theme = () => new Proxy({}, { get: (_t, k) => "#" + String(k) });`,
   // The real file names, but a pass() that only records what it was asked to do.
   "./adapter.js": `
-    export { STATE_FILE, CANARY_STATE_FILE, CANARY_PROOF_FILE, MONITOR_PROOF_FILE } from ${JSON.stringify(REAL_ADAPTER)};
+    export { STATE_FILE, MONITOR_PROOF_FILE } from ${JSON.stringify(REAL_ADAPTER)};
     export const pass = async (_api, opts) => { globalThis.__pass = opts; return { rows: [], saved: true, action: null }; };`,
 };
 
@@ -65,64 +65,37 @@ async function view(props) {
   return v;
 }
 
-test("a pass belongs to the arm it started under: disarming or re-arming in flight stops its close", async () => {
+const KEYS = ["clock", "log", "memory", "owner", "path", "proofPath", "thresholdMs"];
+
+test("every pass gets the same options, with no arm, mode, scope, request or canary", async () => {
+  for (const props of [
+    undefined, {}, { allowClose: false }, { allowClose: true, autoClose: true }, { autoClose: false },
+    { allowClose: true, autoClose: "unpinned", armId: "unpinned-20261206T052040Z" },
+    { canary: true, canaryIdleHours: 1 }, { mode: "report" },
+  ]) {
+    for (const stored of [null, ["report", "off"], ["manual", "armed"], ["auto", "unpinned:tok"]]) {
+      localStorage.m.clear();
+      if (stored) { localStorage.setItem("tab-steward.mode", stored[0]); localStorage.setItem("tab-steward.autoclose", stored[1]); }
+      globalThis.__pass = null;
+      await view(props);
+      const o = globalThis.__pass;
+      const what = `${JSON.stringify(props)} ${stored}`;
+      assert.ok(o, `${what}: the first pass ran at mount`);
+      assert.deepEqual(Object.keys(o).sort(), KEYS, what);
+      assert.equal(o.path, "/synthetic-home/mods/tab-steward/.state.json", what);
+      assert.equal(o.proofPath, null, what);
+      assert.equal(o.thresholdMs, 168 * 3600 * 1000, what);
+    }
+  }
   localStorage.m.clear();
-  const v = await view({ allowClose: true, autoClose: true, armId: "rollout-1" });
-  const o = globalThis.__pass;
-  assert.equal(o.armSig, "props:rollout-1");
-  assert.equal(o.closeArmed, true);
-  assert.equal(o.armed, true);
-  assert.equal(o.allowed("close"), true);
-
-  // Disarmed while the pass is still running.
-  v.closeArmed = false;
-  v.armSig = null;
-  assert.equal(o.allowed("close"), false);
-
-  // Re-armed, but as a new arm: it may not spend the old arm's observed time.
-  v.closeArmed = true;
-  v.armSig = "armed:later-token";
-  assert.equal(o.allowed("close"), false);
-
-  // Only the original arm still permits this pass's close.
-  v.armSig = "props:rollout-1";
-  assert.equal(o.allowed("close"), true);
 });
 
-test("a manual settle pass does not close, but still records the arm", async () => {
-  localStorage.m.clear();
-  const v = await view({ allowClose: true, autoClose: true });
-  v.mode = "manual";
-  v.busy = false;
-  v.tick(fakeCx(), { tabId: "tA" });
-  await settle();
+test("idleHours and monitor are the only props a pass reads", async () => {
+  globalThis.__layoutProps = { idleHours: 24, monitor: true, allowClose: false, canary: true };
+  await view({});
+  globalThis.__layoutProps = null;
   const o = globalThis.__pass;
-  assert.equal(o.closeArmed, false, "a requested settle never also closes");
-  assert.equal(o.armed, true, "but the pass is still an armed one for the record");
-  assert.equal(o.request.tabId, "tA");
-  assert.equal(o.allowed("settle"), true);
-  assert.equal(o.allowed("close"), true, "the arm itself is unchanged");
-});
-
-test("Report-only does not hold back a separate armed auto-close, and the panel says so", async () => {
-  localStorage.m.clear();
-  const v = await view({ allowClose: true, autoClose: true });
-  assert.equal(v.mode, "report");
-  assert.equal(v.closeArmed, true);
-  const o = globalThis.__pass;
-  assert.equal(o.allowed("close"), true, "close is a switch, not a mode");
-  assert.equal(o.allowed("settle"), false, "while Report-only still blocks settles");
-  const texts = (el, out = []) => { out.push(...el.texts); for (const k of el.kids) texts(k, out); return out; };
-  assert.match(texts(v.render(fakeCx())).join("|"), /armed and stays armed in Report-only/);
-});
-
-test("each pass carries its arm's close scope: legacy for autoClose true, unpinned only when asked", async () => {
-  localStorage.m.clear();
-  await view({ allowClose: true, autoClose: true });
-  assert.equal(globalThis.__pass.scope, "labeled");
-  await view({ allowClose: true, autoClose: "unpinned" });
-  assert.equal(globalThis.__pass.scope, "unpinned");
-  localStorage.setItem("tab-steward.autoclose", "armed:old-token");
-  await view({ allowClose: true });
-  assert.equal(globalThis.__pass.scope, "labeled", "an old stored hand arm is not widened by the upgrade");
+  assert.equal(o.thresholdMs, 24 * 3600 * 1000);
+  assert.equal(o.proofPath, "/synthetic-home/mods/tab-steward/.monitor.json");
+  assert.equal(o.path, "/synthetic-home/mods/tab-steward/.state.json");
 });
