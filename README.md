@@ -8,7 +8,7 @@ report-only by default.
 You can opt in to two kinds of action:
 
 - **Settle** idle tabs, by hand or automatically. Settling hides a tab and keeps it running.
-- **Auto-close** a narrow class of local shells that *you* have explicitly marked as disposable. This is a separate, two-step opt-in, never part of the mode cycle.
+- **Auto-close** idle tabs. Once armed, **every unpinned tab is disposable by default** and counts down; no per-terminal label is needed. When the countdown runs out, a tab is closed only if fresh rechecks prove it safe. Otherwise it is settled instead, or kept, and the panel shows why. Arming is a separate opt-in for the whole app, never part of the mode cycle.
 
 ![Tab Steward](preview.png)
 
@@ -28,7 +28,7 @@ The panel docks on the right (300 px). The mod **runs programs**, all read-only:
 
 - `hc ls --json` and `hc get <address> --json` for every terminal (4 at a time)
 - `hc read <address> --lines 40` for every pane terminal (at most 96 per pass)
-- `pgrep -P <pid>`, only for terminals you designated as disposable, with its output discarded
+- `pgrep -P <pid>` for each local pane whose root is a plain shell in its own foreground (at most 96 per pass), with its output discarded
 
 It writes only its own state files under `mods/tab-steward/`. It makes no
 network calls.
@@ -69,11 +69,15 @@ closes anything.
 two ways, both needing `allowClose: true`:
 
 - **From the layout:** `allowClose: true, autoClose: true`. Both must be exactly `true`. The panel then starts armed and shows "Auto-close armed (layout) · disarm".
-- **By hand:** click "Auto-close: off", then "Confirm: auto-close designated idle shells" within 20 s.
+- **By hand:** click "Auto-close: off", then "Confirm: auto-close idle unpinned tabs" within 20 s.
 
 One click disarms either; a layout arm comes back when the panel reloads.
-Each pass takes at most one action in total, and a close comes before an
-auto-settle.
+Each pass takes at most one action in total. The order is: a close (the
+longest countdown first, then the longest idle, then the tab id), then an
+armed settle-instead for an unlabeled shell (same order), then an
+auto-settle. A tab that is blocked never stands in front of one that isn't.
+A settle-instead is authorized by the arm, not by the mode, so it also
+happens in Report-only.
 
 **Auto-close is a switch, not a mode.** An armed auto-close keeps running
 while the mode button still says Report-only — that mode governs settling.
@@ -90,39 +94,84 @@ switching between a layout arm and a hand arm starts every close clock over
 with nothing observed in between. Give each rollout its own `armId` if you
 want to be sure no earlier armed time carries over.
 
-## Auto-close: what qualifies
+## Auto-close: every unpinned tab counts down
 
-Auto-close only ever closes a tab you marked yourself. Mark the shell's
-terminal with two **Core labels**:
+Auto-close is **default-disposable**. While it is armed, every tab's close
+countdown runs, with no labels and no setup, unless the tab is **exempt**:
+
+- **pinned:** a `herdr.pinned` label (even empty) in the App or in Core, or `agents().pinned`
+- **already attempted:** this tab id has had its one close attempt (see below)
+
+The countdown is the armed part of the idle clock. It starts when you arm,
+so arming never spends earlier history. It restarts whenever the tab's idle
+clock restarts: focus, being shown, any status, any observable change, an
+unreadable screen, a gap over 150 s, or a failed pass. It also restarts when
+you disarm, re-arm, change `armId`, or narrow `idleHours`. Clocks saved by
+an earlier version of this mod (which only counted labelled shells) are
+treated as belonging to another arm, so an upgrade restarts them and never
+inherits time.
+
+Armed, the panel lists every counting tab, candidate or not, with
+"countdown 3h 10m, then close", "…then settle (input-unproven)" or "…then
+keep (agent)". So no countdown runs unseen, and nothing that won't be closed
+is presented as if it would be.
+
+### When the countdown runs out: final exceptions
+
+A tab whose countdown has reached the threshold is still closed only when
+**every** one of these holds. Each failure is shown as the row's reason:
+
+1. It is an idle candidate under the normal rules below.
+2. **Not exempt and not protected:** not pinned, not the space's last tab or last unsettled tab (the count uses the full roster, settled tabs included), not focused or shown.
+3. **Local, verifiable topology:** a single terminal pane, no mod panes, no other terminals labelled for the tab, no sub-agent descendants, no unknown parents, and complete `hc get` details for every terminal on the machine. Remote tabs are listed with their countdown and the reason `remote`, and are never closed or settled by auto-close: `hc ls` is local, so a remote inventory can't be verified.
+4. **No workload:** the root never reported an agent status (`agent`), has no parent terminal, *is* the foreground process (`foreground-job`), is a known interactive shell whose `argv[0]` agrees with it exactly (`not-a-plain-shell`), and `pgrep -P <root pid>` exits 1 (`child-processes`; a timeout or error is `children-unknown`).
+5. **Proof of no draft.** See the next section. Without proof the reason is `input-unproven`. With a declared prompt that doesn't match the screen, it is `prompt-mismatch`.
+
+### Proof of no draft, and the tradeoff
+
+**Herdr can't show whether a shell holds a draft.** herdr-core 0.1.23
+tracks a person's draft internally: `hc send` waits for it, for at most 60 s
+after their last key. But nothing in `hc get`, `hc read`, `hc events` or the
+App exposes a draft, the cursor, the time of the last keypress, or shell
+integration marks. A screen whose last line ends in `$`, `#` or `>` proves
+nothing, because a draft sits on that same line after the prompt. A screen that
+has been stable for a week doesn't prove it either: a draft left a week ago
+is just as stable. So the mod never guesses.
+
+What that means for an ordinary, unlabeled local shell:
+
+- Its countdown runs like any other tab's.
+- When it runs out, and `input-unproven` is the **only** exception left (no workload, no pin, not last, local), the armed pass **settles** the tab instead of closing it. Settling hides the tab and keeps it running: nothing is lost, and a draft, if there was one, is still there when you open the tab. The settle goes through every settle check: a saved pass, a fresh matching Core read, an unchanged state file, still armed, and an unchanged App roster, pins and focus. It happens at most once, since a settled tab isn't settled again.
+- It is **never closed**. That is the tradeoff: without proof of input state, an unlabeled shell is hidden, not ended.
+- A known draft (`prompt-mismatch`) or any workload gets neither a close nor a settle.
+
+**Optional evidence makes a real close possible.** If you want a shell to be
+closable, declare its exact idle prompt line as a Core label:
 
 ```sh
-hc label t7 herdr.disposable=1 'herdr.disposable.prompt=you@host:~$'
+hc label t7 'herdr.disposable.prompt=you@host:~$'
 ```
 
-- `herdr.disposable` must be exactly `1`. No other value counts, and App-only labels don't count.
-- `herdr.disposable.prompt` is the exact text of your prompt line when nothing is typed. Trailing spaces are ignored. It is your positive proof of "no draft". A line that merely ends in `$`, `#` or `>` proves nothing, so the mod never guesses.
+It is evidence, not eligibility. The tab counts down with or without it.
+With it, the final gate compares the last non-blank screen line (trailing
+spaces ignored) with the declared text exactly. Adding, changing or removing
+the label restarts the countdown, so evidence never buys time. App-only
+labels don't count. A prompt with a clock or other changing text never
+matches, which is safe. A multi-line prompt is declared by its last line.
+The old `herdr.disposable=1` label is no longer read: it is neither needed
+nor meaningful.
 
-The tab is closed only when **every** one of these gates holds:
-
-1. It is an idle candidate under the normal rules below, *and* auto-close has been **armed** for a full threshold while every gate held. Arming never spends idle time observed earlier. Disarming, or any gate failing, restarts this close clock. Narrowing `idleHours` restarts every clock.
-2. It is local, with a single terminal pane, no mod panes, and no other terminals labelled for the tab.
-3. It has no sub-agent descendants and no unknown parents.
-4. It is neither the space's last tab nor its last unsettled tab. The count uses the full roster, settled tabs included.
-5. It is not pinned: no `herdr.pinned` label, even empty, in the App or in Core, and no `agents().pinned`.
-6. The root process is live, never reported an agent status, has no parent terminal, and *is* the foreground process.
-7. The foreground process name is a known interactive shell, and `argv[0]` agrees with it exactly (`-bash` and `/bin/bash` both count as `bash`).
-8. `pgrep -P <root pid>` exits 1, meaning no children. Exit 0, a timeout or any error blocks the close.
-9. The last non-blank screen line equals your declared prompt, and the screen-plus-history hash is unchanged.
+### Fresh proof before acting
 
 At the moment of acting, the mod re-proves everything from fresh reads, not
 from the snapshot:
 
 - a fresh local `hc ls`, plus `hc get` for every row, matches the pass exactly: rows, pins, parents, labels, argv and process identity
-- the root gate is checked again
+- the root gate is checked again (live, unpinned, no parent, a plain shell in its own foreground, never reported a status)
 - a fresh screen read must match both the hash and the prompt
 - a fresh `pgrep` must exit 1
 - the state file is unchanged since this pass saved it (CAS)
-- then, **after** those slow reads, the Core row set and the root gate are compared again and `pgrep` is run again, so that a Core-only pin, a withdrawn designation or a new child arriving during the screen or state read is still caught
+- then, **after** those slow reads, the Core row set and the root gate are compared again and `pgrep` is run again, so that a Core-only pin, a changed prompt label or a new child arriving during the screen or state read is still caught
 - the attempt is reserved in the state file (see below)
 - the screen is then read one last time and must still match the hash and the prompt, so a draft typed during any of those rechecks aborts
 - the pass is still under 30 s old
@@ -163,12 +212,11 @@ from the state file (or the file, which also restarts every clock).
 
 ### What this can't establish
 
-These limits are why closing is opt-in, per terminal.
-
-- Herdr has no trusted input telemetry. Typing that leaves the screen exactly as it was (typed and then erased) can't be seen. Neither can reading without scrolling, or activity on another client between samples.
+- Herdr exposes no input telemetry: no draft, no cursor, no last keypress. That is why an unlabeled shell is settled instead of closed (see above). Typing that leaves the screen exactly as it was (typed and then erased) can't be seen. Neither can reading without scrolling, or activity on another client between samples.
 - `pgrep -P` sees direct children only. It misses processes that were disowned, double-forked or started through `setsid`.
 - The prompt proof is only as good as the prompt you declare. A prompt that includes a clock or changing text never matches, and that is safe. A multi-line prompt has to be declared by its last line.
-- Remote tabs are never closed: `hc ls` is local, so a remote inventory can't be verified.
+- Remote tabs are never closed or auto-settled: `hc ls` is local, so a remote inventory can't be verified. They are listed with their countdown for review.
+- A tab with several panes, an agent, or a foreground program is never closed, whatever its idle time: Herdr gives no way to prove that ending it loses nothing.
 
 ## What counts as idle
 
@@ -182,7 +230,7 @@ The clock restarts when any of these happens:
 - something observable changes:
   - an agent's `seq`/`since`, or a terminal's `status_ms`/`turn`
   - pane layout, terminals, creation times, pid or foreground process
-  - pins, descendants, children or the prompt match (for designated shells)
+  - pins, descendants, children (for plain shell roots) or the prompt match (for terminals with a declared prompt)
   - the opaque fingerprint of each pane terminal's screen plus its last 40 history lines, agents included
 - a screen can't be read, or details are inconsistent
 - the gap between saved samples exceeds **150 s**, or the state file is malformed
@@ -223,7 +271,7 @@ bounded non-negative integers and epoch-millisecond times:
 - `passes`, `savedPasses`, `unsavedPasses`, `failedPasses`, `slowPasses`, `clockBackwardPasses`
 - `gapsOverLimit` (sampling gaps over 150 s) and `maxGapMs`
 - `observations`: tab samples in total
-- cumulative counts: `protectedObservations`, `reviewOnlyObservations` (unknown or unverifiable), `resetObservations` (skipped or restarted), `candidateObservations`, `settleEligibleObservations`, `closeGateObservations`
+- cumulative counts: `protectedObservations`, `reviewOnlyObservations` (unknown or unverifiable), `resetObservations` (skipped or restarted), `candidateObservations`, `settleEligibleObservations`, `closeGateObservations`, `countdownObservations` (armed tabs counting down), `settleInsteadObservations` (due tabs whose only exception is `input-unproven`)
 - `last`, the same counts from the latest pass
 - `maxCandidates` and `thresholdMs`
 - `mode` (`report-only-canary`), `armed` (always `false` here), `armedPasses`, and the action counts `actionAttempts`, `actionsCompleted`, `actionsRefused`, `closeAttempts`, `closesCompleted` — all forced to 0 in a canary
@@ -260,7 +308,7 @@ two flags — no ids, names, paths, commands or screen text — and
 State files hold tab ids, terminal addresses, timestamps and salted,
 non-cryptographic opaque hashes. They hold no names, folders, commands,
 labels, prompts, screen text or status messages. Screen text is reduced to a
-hash, plus a yes/no prompt match for designated shells, and then dropped.
+hash, plus a yes/no prompt match for terminals with a declared prompt, and then dropped.
 Logs hold an action, a tab id and a reason code.
 
 ## Tests
@@ -275,6 +323,11 @@ The tests run against a synthetic Herdr (bare `hc ls`, rich `hc get`, fake
 - the 168 h default boundary and the threshold bounds
 - stale timestamps, gaps and failed passes
 - pins (App and Core), descendants, last and last-visible tabs
+- unlabeled ordinary tabs starting and progressing their countdown, and settled (never closed) when it runs out
+- exemptions (App, Core and agent pins), last and last-visible tabs, the focused tab, remote tabs
+- known drafts, foreground jobs, children, unknown topology and missing evidence: neither close nor settle
+- countdown resets on an unreadable screen, a gap, a failed pass, a lease takeover, and clocks saved by the older policy
+- fair choice: longest countdown first, a blocked tab never in front, a close before a settle-instead
 - every close gate, and every fresh-proof refusal after the save
 - ambiguous closes that are never retried
 - arming that doesn't spend prior history, disarming, and threshold narrowing

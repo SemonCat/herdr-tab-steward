@@ -2,11 +2,12 @@
 // object (the real `herdr` module in main.js, fakes in tests) and turns them
 // into the normalized snapshot policy.js works on. The only commands it ever
 // runs are `tab.settle` and (armed auto-close only) `tab.close`, each on one
-// exact tab id, from pass().
+// exact tab id, from pass(). An armed pass may settle instead of closing when
+// the only thing missing is proof of the shell's input state.
 import {
   MAX_GAP_MS, MAX_PASS_MS, opaque, freshState, parseState, serializeState,
   leaseHeldByOther, observe, settleBlocker, closeBlockers, promptMatches, idleThreshold,
-  DISPOSABLE_LABEL, DISPOSABLE_VALUE, PROMPT_LABEL, SHELLS, programName,
+  countdownExempt, byCountdown, PROMPT_LABEL, SHELLS, SETTLE_INSTEAD, COUNTDOWN_TAG, programName,
 } from "./policy.js";
 
 export const STATE_FILE = "mods/tab-steward/.state.json";
@@ -184,9 +185,8 @@ export async function collect(api, salt) {
         pid: d.pid, fgPid: Number.isInteger(fg?.pid) ? fg.pid : null, fgName: typeof fg?.name === "string" ? fg.name : null,
         argv0: Array.isArray(d.argv) && typeof d.argv[0] === "string" ? d.argv[0] : null,
       } : null,
-      // Exact opt-in markers, from Core only. Kept in memory, never saved.
-      disposable: !prefix && detail === "ok" && d?.labels?.[DISPOSABLE_LABEL] === DISPOSABLE_VALUE,
-      promptLabel: !prefix && typeof d?.labels?.[PROMPT_LABEL] === "string" ? d.labels[PROMPT_LABEL] : null,
+      // Optional input evidence, from Core only. Kept in memory, never saved.
+      promptLabel: !prefix && detail === "ok" && typeof d?.labels?.[PROMPT_LABEL] === "string" ? d.labels[PROMPT_LABEL] : null,
     });
   });
 
@@ -206,14 +206,17 @@ export async function collect(api, salt) {
   for (const s of spaces) for (const t of s.tabs) for (const p of t.panes) if (p.terminal) targets.push(p.terminal);
   await pool(targets.slice(0, SCREEN_CAP), CONCURRENCY, async (a) => {
     const term = terminals.get(a);
-    const sc = await readScreen(api, a, salt, term?.disposable ? term.promptLabel : null);
+    const sc = await readScreen(api, a, salt, term?.promptLabel ?? null);
     if (!sc) return;
     screens.set(a, sc.hash);
-    if (term?.disposable) prompts.set(a, sc.prompt);
+    if (term?.promptLabel != null) prompts.set(a, sc.prompt);
   });
-  // Designated disposable shells only: are there processes under the root?
-  const designated = [...terminals.values()].filter((t) => t.disposable && t.state === "live" && Number.isInteger(t.proc?.pid));
-  await pool(designated, CONCURRENCY, async (t) => { children.set(t.address, await hasChildren(api, t.proc.pid)); });
+  // Every local pane whose root is a plain shell in its own foreground: are
+  // there processes under it? No label needed; output discarded.
+  const shells = [...new Set(targets)].slice(0, SCREEN_CAP).map((a) => terminals.get(a))
+    .filter((t) => t && !machinePrefix(t.address) && t.detail === "ok" && t.state === "live" &&
+      Number.isInteger(t.proc?.pid) && t.proc.fgPid === t.proc.pid && SHELLS.has(t.proc.fgName));
+  await pool(shells, CONCURRENCY, async (t) => { children.set(t.address, await hasChildren(api, t.proc.pid)); });
 
   const core = { keys: list ? [...list.keys()].sort() : null, details: new Map() };
   order.forEach((a, i) => { if (!machinePrefix(a)) core.details.set(a, details[i]); });
@@ -221,7 +224,7 @@ export async function collect(api, salt) {
 }
 
 // One screen + history read, reduced at once to a salted hash and (for a
-// designated shell) whether its last line is exactly the declared prompt.
+// terminal with a declared prompt) whether its last line is exactly that prompt.
 async function readScreen(api, address, salt, promptLabel) {
   const r = await safe(() => api.hc(["read", address, "--lines", SCREEN_LINES]), null);
   if (!r || r.code !== 0 || typeof r.stdout !== "string") return null;
@@ -277,7 +280,10 @@ async function save(api, path, state, expected) {
 
 // One observation pass, optionally followed by at most one action:
 //   request: { tabId }  — the person clicked Settle on this exact tab
-//   closeArmed: true    — auto-close the longest-idle close-eligible tab, if any
+//   closeArmed: true    — every unpinned tab's close countdown runs; then close
+//                         the eligible tab with the longest countdown, if any,
+//                         or else settle one whose only exception is
+//                         input-unproven (reversible; authorized by the arm)
 //   autoSettle: true    — otherwise settle the longest-idle actionable tab, if any
 //   canary: true        — forced report-only: no action at all, plus a proof file
 //   armSig: string      — which arm the close clocks belong to; a different one
@@ -340,24 +346,32 @@ export async function runPass(api, {
   const { state, rows } = observed;
   const globalReset = memory.resetPending ? "previous-pass-failed" : observed.globalReset;
 
-  // Close authorization has its own clock: it starts only while auto-close is
-  // armed and every static close gate holds, so arming never spends time
-  // observed before it.
+  // The close countdown has its own clock: it starts only while auto-close is
+  // armed, so arming never spends time observed before it. It needs no label:
+  // every tab counts down unless pinned or already attempted. It shares the
+  // idle record, so anything that restarts the idle clock (activity, a change,
+  // a gap, a failed pass) restarts it too.
   // A different arm than the saved clocks belong to starts them over at t0,
   // exactly as a first arm would: re-arming never inherits earlier armed time,
-  // even when nothing was observed in between.
-  const armChanged = closeArmed && (state.armSig ?? null) !== (armSig ?? null);
-  state.armSig = closeArmed ? armSig ?? null : null;
+  // even when nothing was observed in between. Clocks saved by an older policy
+  // carry no COUNTDOWN_TAG, so they count as another arm.
+  const armKey = closeArmed ? `${COUNTDOWN_TAG}|${armSig ?? ""}` : null;
+  const armChanged = closeArmed && state.armSig !== armKey;
+  state.armSig = armKey;
   for (const r of rows) {
     const rec = state.tabs[r.id];
+    r.closeExempt = countdownExempt(r, state.closeTried);
     r.closeBlockers = closeBlockers(snap, r);
     // A close already reserved for this tab is never offered again, whatever
     // the clocks say: the reservation outlives resets, re-arms and reloads.
     if (state.closeTried[r.id] != null) r.closeBlockers.push("close-attempted");
-    if (closeArmed && !r.closeBlockers.length) { if (armChanged) rec.closeFirst = t0; else rec.closeFirst ??= t0; }
+    if (closeArmed && !r.closeExempt) { if (armChanged) rec.closeFirst = t0; else rec.closeFirst ??= t0; }
     else delete rec.closeFirst;
-    r.closeIdleMs = rec.closeFirst == null ? 0 : t0 - rec.closeFirst;
-    r.closeEligible = closeArmed && r.actionable && !r.closeBlockers.length && r.closeIdleMs >= threshold;
+    r.countdown = rec.closeFirst != null;
+    r.closeIdleMs = r.countdown ? t0 - rec.closeFirst : 0;
+    const due = r.countdown && r.closeIdleMs >= threshold;
+    r.closeEligible = due && r.actionable && !r.closeBlockers.length;
+    r.settleInstead = due && r.actionable && !r.settled && r.closeBlockers.length === 1 && r.closeBlockers[0] === SETTLE_INSTEAD;
   }
   state.lease = { owner, until: t0 + MAX_GAP_MS };
   const savedText = serializeState(state);
@@ -365,23 +379,27 @@ export async function runPass(api, {
   if (saved) memory.resetPending = false;
   const result = { rows, state, saved, globalReset, problem: loaded.problem, action: null, t0, threshold };
 
-  let target = null, kind = "settle";
+  // `instead`: a settle the close arm authorizes, in place of a close the
+  // platform can't make safe. It goes through every settle check below.
+  let target = null, kind = "settle", instead = false;
   if (request) target = rows.find((r) => r.id === request.tabId) ?? { missing: request.tabId };
   else {
     const attempted = memory.attempted ?? new Set();
     if (closeArmed) {
-      target = rows.filter((r) => r.closeEligible && !attempted.has(r.id)).sort((a, b) => b.idleMs - a.idleMs)[0] ?? null;
+      target = rows.filter((r) => r.closeEligible && !attempted.has(r.id)).sort(byCountdown)[0] ?? null;
       if (target) kind = "close";
+      else if ((target = rows.filter((r) => r.settleInstead).sort(byCountdown)[0] ?? null)) instead = true;
     }
     if (!target && autoSettle) target = rows.filter((r) => r.actionable && !r.settled).sort((a, b) => b.idleMs - a.idleMs)[0] ?? null;
   }
+  const gate = instead ? "close" : kind;
   if (!target) return result;
   const tabId = target.missing ?? target.id;
-  const stop = (why) => { result.action = done(log, kind, tabId, { ok: false, why }); return result; };
+  const stop = (why) => { result.action = done(log, kind, tabId, { ok: false, why, ...(instead ? { instead: SETTLE_INSTEAD } : {}) }); return result; };
   if (canary) return stop("canary");
   if (!saved) return stop("state-not-saved");
   if (kind === "settle") { const why = settleBlocker(target.missing ? null : target); if (why) return stop(why); }
-  if (!allowed(kind)) return stop("mode-changed");
+  if (!allowed(gate)) return stop("mode-changed");
 
   // Core last look: exact local row set, pins, parents, tab labels, and the
   // target's own processes, statuses, argv and labels must match this pass.
@@ -399,10 +417,10 @@ export async function runPass(api, {
     if (!d || !rootGate(d)) return stop("root-gate");
     const sc = await readScreen(api, root, prev.salt, d.labels[PROMPT_LABEL]);
     if (!sc || sc.hash !== snap.screens.get(root)) return stop("screen-changed");
-    if (!sc.prompt) return stop("prompt-unproven");
+    if (!sc.prompt) return stop("prompt-mismatch");
     const kids = await hasChildren(api, d.pid);
     if (kids !== false) return stop(kids ? "child-processes" : "children-unknown");
-    if (!term?.disposable) return stop("not-designated");
+    if (!term?.promptLabel) return stop("input-unproven");
   }
   // Nobody invalidated or advanced the observation since we saved it.
   if ((await loadState(api, path)).text !== savedText) return stop("state-changed");
@@ -434,13 +452,13 @@ export async function runPass(api, {
     // reservation write still aborts.
     const sc2 = await readScreen(api, root, prev.salt, d2.labels[PROMPT_LABEL]);
     if (!sc2 || sc2.hash !== snap.screens.get(root)) return stop("screen-changed");
-    if (!sc2.prompt) return stop("prompt-unproven");
+    if (!sc2.prompt) return stop("prompt-mismatch");
   }
 
   // Final look, with no await between it and the command.
   const t2 = clock();
   if (t2 < t0 || t2 - t0 > MAX_PASS_MS) return stop("observation-stale");
-  if (!allowed(kind)) return stop("mode-changed");
+  if (!allowed(gate)) return stop("mode-changed");
   let fresh;
   try {
     fresh = { spaces: api.spaces(), panes: api.panes(), agents: api.agents(), terminals: api.terminals(), focused: api.focused() };
@@ -471,17 +489,16 @@ export async function runPass(api, {
       : { ok: false, why: "unverified", attempted: true, verified: false });
     return result;
   }
-  result.action = done(log, kind, tabId, { ok: true, why: null });
+  result.action = done(log, kind, tabId, { ok: true, why: null, ...(instead ? { instead: SETTLE_INSTEAD } : {}) });
   return result;
 }
 
-// The fresh root must still be a live, designated, unpinned plain shell that
-// is its own foreground process, with name and argv0 agreeing exactly.
+// The fresh root must still be a live, unpinned plain shell that is its own
+// foreground process, with name and argv0 agreeing exactly.
 function rootGate(d) {
   const fg = d.foreground;
   const argv0 = Array.isArray(d.argv) && typeof d.argv[0] === "string" ? d.argv[0] : null;
-  return d.state === "live" && isObj(d.labels) && d.labels[DISPOSABLE_LABEL] === DISPOSABLE_VALUE &&
-    !hasPin(d.labels) && !d.reported && word(d.status) == null && d.parent == null &&
+  return d.state === "live" && isObj(d.labels) && !hasPin(d.labels) && !d.reported && word(d.status) == null && d.parent == null &&
     isObj(fg) && fg.pid === d.pid && SHELLS.has(fg.name) && programName(argv0) === fg.name;
 }
 
@@ -493,8 +510,10 @@ const PROOF_VERSION = 1;
 const COUNTERS = ["passes", "savedPasses", "unsavedPasses", "failedPasses", "slowPasses", "clockBackwardPasses",
   "gapsOverLimit", "observations", "protectedObservations", "reviewOnlyObservations", "resetObservations",
   "candidateObservations", "settleEligibleObservations", "closeGateObservations", "actionAttempts",
-  "actionsCompleted", "actionsRefused", "closeAttempts", "closesCompleted", "armedPasses"];
-const LAST = ["tabs", "protected", "reviewOnly", "reset", "candidates", "settleEligible", "closeGatesPassed"];
+  "actionsCompleted", "actionsRefused", "closeAttempts", "closesCompleted", "armedPasses",
+  "countdownObservations", "settleInsteadObservations"];
+const LAST = ["tabs", "protected", "reviewOnly", "reset", "candidates", "settleEligible", "closeGatesPassed",
+  "countdowns", "settleInstead"];
 const safeInt = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
 const add = (a, b) => Math.min(Number.MAX_SAFE_INTEGER, safeInt(a) + safeInt(b));
 
@@ -544,6 +563,8 @@ async function recordProof(api, proofPath, { t0, rows = null, saved = false, err
       candidates: rows.filter((r) => r.candidate).length,
       settleEligible: rows.filter((r) => r.actionable && !r.settled).length,
       closeGatesPassed: rows.filter((r) => r.actionable && !r.closeBlockers.length).length,
+      countdowns: rows.filter((r) => r.countdown).length,
+      settleInstead: rows.filter((r) => r.settleInstead).length,
     };
     p.last = n;
     p.observations = add(p.observations, n.tabs);
@@ -553,6 +574,8 @@ async function recordProof(api, proofPath, { t0, rows = null, saved = false, err
     p.candidateObservations = add(p.candidateObservations, n.candidates);
     p.settleEligibleObservations = add(p.settleEligibleObservations, n.settleEligible);
     p.closeGateObservations = add(p.closeGateObservations, n.closeGatesPassed);
+    p.countdownObservations = add(p.countdownObservations, n.countdowns);
+    p.settleInsteadObservations = add(p.settleInsteadObservations, n.settleInstead);
     if (n.candidates > p.maxCandidates) p.maxCandidates = n.candidates;
   }
   // Action outcomes. "attempted" means a command was actually issued.

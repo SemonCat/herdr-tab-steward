@@ -102,7 +102,9 @@ export default class TabSteward extends View {
       const a = this.result.action;
       // A close says "ok" only after the tab is verified gone; a settle says
       // "ok" when Herdr accepted the command, which is not the same thing.
-      if (a && a.kind === "close") this.note = a.ok ? "Closed one designated idle shell tab (verified)." : `Close not done: ${a.why}.`;
+      if (a && a.kind === "close") this.note = a.ok ? "Closed one idle shell tab (verified)." : `Close not done: ${a.why}.`;
+      else if (a && a.instead) this.note = a.ok
+        ? `Settled one tab instead of closing it (${a.instead}); it keeps running.` : `Not settled instead of closing: ${a.why}.`;
       else if (a) this.note = a.ok ? "Settle accepted for one tab (still running)." : `Not settled: ${a.why}.`;
       this.busy = false;
       cx.notify();
@@ -119,8 +121,15 @@ export default class TabSteward extends View {
     const label = `${r.spaceName || "space"} › ${r.name || "tab"}`;
     const why = r.actionable ? `${r.kind} · may settle` : `review only · ${r.reviewOnly[0] ?? r.kind}`;
     let close = "";
-    if (this.closeArmed && r.closeBlockers && !r.closeBlockers.length) {
-      close = r.closeEligible ? " · auto-close next" : ` · auto-close in ${hours(Math.max(0, this.threshold - r.closeIdleMs))}`;
+    if (this.closeArmed && r.closeBlockers) {
+      // What the countdown will meet when it runs out, said up front.
+      const unproven = r.closeBlockers.length === 1 && r.closeBlockers[0] === "input-unproven";
+      const then = !r.closeBlockers.length ? "close"
+        : unproven && !r.settled ? "settle (input-unproven)" : `keep (${r.closeBlockers[0]})`;
+      if (r.closeExempt) close = ` · exempt: ${r.closeExempt}`;
+      else if (!r.countdown) close = "";
+      else if (r.closeIdleMs < this.threshold) close = ` · countdown ${hours(this.threshold - r.closeIdleMs)}, then ${then}`;
+      else close = r.closeEligible ? " · auto-close next" : r.settleInstead ? " · settle next (input-unproven)" : ` · ${then}`;
     }
     const controls = [];
     if (!this.canary && this.mode !== "report" && !this.busy) {
@@ -148,7 +157,7 @@ export default class TabSteward extends View {
       }, true);
     }
     if (this.arming > Date.now()) {
-      return this.button("close-arm-confirm", "Confirm: auto-close designated idle shells", t, (_e, cx) => {
+      return this.button("close-arm-confirm", "Confirm: auto-close idle unpinned tabs", t, (_e, cx) => {
         this.arming = 0;
         this.closeArmed = true;
         // A fresh token: re-arming starts the close clocks over, even if no
@@ -166,13 +175,19 @@ export default class TabSteward extends View {
     const res = this.result;
     const rows = res?.rows ?? [];
     const cands = rows.filter((r) => r.candidate).sort((a, b) => b.idleMs - a.idleMs);
+    // Armed: every counting tab is listed too, so no countdown runs unseen.
+    const counting = this.closeArmed ? rows.filter((r) => r.countdown) : [];
+    const listed = this.closeArmed
+      ? [...new Set([...counting, ...cands])].sort((a, b) => (b.closeIdleMs ?? 0) - (a.closeIdleMs ?? 0) || b.idleMs - a.idleMs)
+      : cands;
     const protectedCount = rows.filter((r) => r.protections.length).length;
     let status;
     if (this.checkMode) status = "Check mode: not observing.";
     else if (!res) status = "First scan…";
     else if (res.passive) status = "Another Tab Steward copy is observing; this one only waits.";
     else if (res.error) status = `Scan missed (${res.error}); idle clocks restart.`;
-    else status = `${rows.length} tabs watched · ${protectedCount} protected · ${cands.length} idle ≥ ${Math.round(this.threshold / HOUR)}h`;
+    else status = `${rows.length} tabs watched · ${protectedCount} protected · ${cands.length} idle ≥ ${Math.round(this.threshold / HOUR)}h` +
+      (this.closeArmed ? ` · ${counting.length} counting down` : "");
     const closeCtl = this.closeControl(t);
 
     return v_flex().id("root").size_full().bg(t.surface).p(8).gap(6).text_size(12)
@@ -189,6 +204,8 @@ export default class TabSteward extends View {
       // Auto-close is not a mode: Report-only does not hold it back.
       .when(this.closeArmed && this.mode === "report", (el) => el.child(div().text_color(t.blocked).text_size(11)
         .child("Auto-close is armed and stays armed in Report-only: it is a separate switch, not a mode.")))
+      .when(this.closeArmed, (el) => el.child(div().text_color(t.dim).text_size(11)
+        .child("Every unpinned tab counts down. Herdr can't show whether a shell holds a draft, so a shell without an exact prompt label is settled, not closed.")))
       .when(this.canary, (el) => el.child(div().text_color(t.dim).text_size(11)
         .child(`Canary: never acts. Proof: ${CANARY_PROOF_FILE}`)))
       .when(this.monitor, (el) => el.child(div().text_color(t.dim).text_size(11)
@@ -200,7 +217,7 @@ export default class TabSteward extends View {
         el.child(div().text_color(t.blocked).text_size(11).child("State not saved this scan; clocks may restart.")))
       .when(!!this.note, (el) => el.child(div().text_color(t.accent).text_size(11).child(this.note)))
       .child(v_flex().id("list").flex_1().overflow_y_scrollbar()
-        .when(cands.length === 0, (el) => el.child(div().text_color(t.dim).child("No idle candidates.")))
-        .children(cands.map((r) => this.row(r, t))));
+        .when(listed.length === 0, (el) => el.child(div().text_color(t.dim).child("No idle candidates.")))
+        .children(listed.map((r) => this.row(r, t))));
   }
 }

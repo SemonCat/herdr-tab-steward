@@ -31,7 +31,7 @@ export function idleThreshold(ms) {
   return Math.min(MAX_IDLE_HOURS * HOUR, Math.max(MIN_IDLE_HOURS * HOUR, n));
 }
 
-// Interactive shells a designated disposable terminal may run as its root.
+// Interactive shells a closable terminal may run as its root.
 export const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh"]);
 // "/bin/zsh" -> "zsh", "-bash" (login shell) -> "bash".
 export function programName(argv0) {
@@ -39,10 +39,22 @@ export function programName(argv0) {
   const base = argv0.slice(argv0.lastIndexOf("/") + 1).replace(/^-/, "");
   return base || null;
 }
-// The exact, documented opt-in markers (Core labels on the terminal).
-export const DISPOSABLE_LABEL = "herdr.disposable";
-export const DISPOSABLE_VALUE = "1";
+// Optional input evidence (a Core label on the terminal): the exact text of
+// its prompt line with nothing typed. Never needed for eligibility or the
+// countdown; without it a tab's close countdown still runs, and only the
+// final close is held back with "input-unproven" (see closeBlockers).
 export const PROMPT_LABEL = "herdr.disposable.prompt";
+// Every unpinned tab is disposable by default once auto-close is armed. These
+// stop its close countdown altogether; everything else is checked only when
+// the countdown has run out (closeBlockers) and again, fresh, at action time.
+export const COUNTDOWN_EXEMPT = ["pinned"];
+// The only final exception an armed pass may answer with a reversible settle
+// instead of a close: an otherwise closable local shell whose input state the
+// platform can't show. A suspected draft or any workload gets nothing.
+export const SETTLE_INSTEAD = "input-unproven";
+// Saved close clocks carry this tag with their arm. Clocks saved by an older
+// policy (which counted different things) never match, so they restart.
+export const COUNTDOWN_TAG = "cd2";
 
 // True only when the last non-blank line of `text`, with trailing spaces
 // removed, equals `prompt` (trailing spaces removed) exactly.
@@ -263,9 +275,11 @@ export function settleBlocker(row) {
   return row.reviewOnly[0] ?? "review-only";
 }
 
-// Why a row's tab may not be auto-closed, from one snapshot. Empty means every
-// static gate holds; closing also needs a candidate whose close clock (armed
-// time) reached the threshold, and the adapter re-proves each gate fresh.
+// Why a counted-down tab may not be closed after all, from one snapshot. These
+// are final exceptions, not eligibility: the countdown runs regardless (unless
+// exempt), and the reason is shown. Empty means every gate holds; closing also
+// needs a candidate whose close clock (armed time) reached the threshold, and
+// the adapter re-proves each gate fresh.
 export function closeBlockers(snap, row) {
   const out = [];
   // Not "is a candidate yet": the close clock may run alongside the idle clock.
@@ -279,7 +293,6 @@ export function closeBlockers(snap, row) {
   const t = addr ? snap.terminals.get(addr) : null;
   if (!t || addr.includes("/")) { out.push("terminal-unverified"); return [...new Set(out)]; }
   if (t.detail !== "ok" || t.state !== "live" || !t.proc) out.push("terminal-unverified");
-  if (!t.disposable) out.push("not-designated");
   if (t.pinned) out.push("pinned");
   if (t.reported || t.status != null) out.push("reports-status");
   if (t.proc) {
@@ -288,6 +301,25 @@ export function closeBlockers(snap, row) {
   }
   const kids = snap.children?.get(addr);
   if (kids !== false) out.push(kids === true ? "child-processes" : "children-unknown");
-  if (snap.prompts?.get(addr) !== true) out.push("prompt-unproven");
+  // Herdr exposes no draft, cursor or last-key fact, and a bare prompt sigil
+  // proves nothing. Only an exact declared prompt line counts as evidence.
+  if (t.promptLabel == null) out.push("input-unproven");
+  else if (snap.prompts?.get(addr) !== true) out.push("prompt-mismatch");
   return [...new Set(out)];
+}
+
+// Why a row's close countdown does not run at all, or null if it runs. Only
+// a pin or a close already attempted on this tab exempts it; every other
+// tab counts down, and its final exceptions are shown, not hidden.
+export function countdownExempt(row, closeTried) {
+  const pin = row.protections.find((p) => COUNTDOWN_EXEMPT.includes(p));
+  if (pin) return pin;
+  if (closeTried?.[row.id] != null) return "close-attempted";
+  return null;
+}
+
+// Fair, deterministic order among rows already filtered to eligible ones:
+// longest countdown first, then longest idle, then tab id.
+export function byCountdown(a, b) {
+  return (b.closeIdleMs - a.closeIdleMs) || (b.idleMs - a.idleMs) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }

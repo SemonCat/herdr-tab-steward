@@ -1,4 +1,5 @@
-// Auto-close of designated disposable shells, and the forced report-only canary.
+// Auto-close of idle shells that carry the optional exact-prompt evidence, and
+// the forced report-only canary. Unlabeled tabs: tests/default-disposable.test.js.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MAX_GAP_MS, SCAN_MS, HOUR, parseState, promptMatches, programName } from "../mods/tab-steward/policy.js";
@@ -12,9 +13,9 @@ const OWNER = "copy-test";
 const TH = HOUR;
 const PROMPT = "user@box:~$";
 
-// tA becomes a designated disposable plain shell with an exact declared prompt.
+// tA's plain shell gets the optional input evidence: its exact declared prompt.
+// No other label is involved; every tab is disposable by default.
 function designate(w) {
-  w.core[0].labels["herdr.disposable"] = "1";
   w.core[0].labels["herdr.disposable.prompt"] = PROMPT;
   return w;
 }
@@ -51,7 +52,7 @@ test("prompt proof is exact, not 'ends with $'", () => {
 
 // ---------- positive path ----------
 
-test("a designated idle shell is closed by exact id after the threshold, verified, never confirmed", async () => {
+test("an idle shell with prompt evidence is closed by exact id after the threshold, verified, never confirmed", async () => {
   const { api, r } = await armedUntil();
   assert.deepEqual(closes(api), [["tab.close", { id: "tA" }]]);
   assert.ok(!("confirmed" in closes(api)[0][1]));
@@ -105,7 +106,7 @@ test("narrowing the threshold resets all clocks; widening keeps them", async () 
   assert.equal(row(r, "tA").idleMs, 0);
 });
 
-test("report-only (not armed) never closes or settles an eligible designated shell", async () => {
+test("report-only (not armed) never closes or settles an eligible shell", async () => {
   const w = designate(world());
   const api = fakeApi(w);
   const r = await run(api, T0, T0 + 3 * TH);
@@ -128,13 +129,10 @@ test("state and logs hold no prompt, screen text, labels or names", async () => 
 // ---------- static gates (each must block) ----------
 
 const gates = [
-  ["no designation", (w) => { delete w.core[0].labels["herdr.disposable"]; }, "not-designated"],
-  ["designation value is not exactly 1", (w) => { w.core[0].labels["herdr.disposable"] = "true"; }, "not-designated"],
-  ["designation value with spaces", (w) => { w.core[0].labels["herdr.disposable"] = " 1"; }, "not-designated"],
-  ["designation only in App labels", (w) => { delete w.core[0].labels["herdr.disposable"]; w.terminals[0].labels["herdr.disposable"] = "1"; }, "not-designated"],
-  ["no declared prompt", (w) => { delete w.core[0].labels["herdr.disposable.prompt"]; }, "prompt-unproven"],
-  ["a visible draft", (w) => { w.screens.t1 += "rm -rf build"; }, "prompt-unproven"],
-  ["a different prompt that also ends in $", (w) => { w.screens.t1 = "other@host:/tmp$ "; }, "prompt-unproven"],
+  ["no declared prompt (input state unknown)", (w) => { delete w.core[0].labels["herdr.disposable.prompt"]; }, "input-unproven"],
+  ["the declared prompt only in App labels", (w) => { delete w.core[0].labels["herdr.disposable.prompt"]; w.terminals[0].labels["herdr.disposable.prompt"] = PROMPT; }, "input-unproven"],
+  ["a visible draft", (w) => { w.screens.t1 += "rm -rf build"; }, "prompt-mismatch"],
+  ["a different prompt that also ends in $", (w) => { w.screens.t1 = "other@host:/tmp$ "; }, "prompt-mismatch"],
   ["Core pin present but empty", (w) => { w.core[0].labels["herdr.pinned"] = ""; }, "pinned"],
   ["App pin label", (w) => { w.terminals[0].labels["herdr.pinned"] = ""; }, "pinned"],
   ["child processes", (w) => { w.children[101] = true; }, "child-processes"],
@@ -157,8 +155,8 @@ for (const [name, mutate, why] of gates) {
   });
 }
 
-test("close gate: an agent tab, even if labelled disposable, is never closed", async () => {
-  const { api, r } = await armedUntil((w) => { w.core[1].labels["herdr.disposable"] = "1"; w.core[1].labels["herdr.disposable.prompt"] = "x"; });
+test("close gate: an agent tab, even with a declared prompt, is never closed", async () => {
+  const { api, r } = await armedUntil((w) => { w.core[1].labels["herdr.disposable.prompt"] = "x"; w.screens.t2 = "x"; });
   assert.ok(row(r, "tB").closeBlockers.includes("agent"));
   assert.ok(closes(api).every((c) => c[1].id !== "tB"));
 });
@@ -173,7 +171,7 @@ test("close gate: remote tabs stay report-only", async () => {
     ] });
     w.panes.push({ pane: "box/p2", tab: "box/tR2", terminal: "box/t2" }, { pane: "box/p1", tab: "box/tR", terminal: "box/t1" });
     w.terminals.push({ address: "box/t2", labels: { "herdr.tab": "tR2" }, state: "live" }, { address: "box/t1", labels: { "herdr.tab": "tR" }, state: "live" });
-    w.core.push(rich("box/t2", 502, "bash", { "herdr.tab": "tR2", "herdr.disposable": "1", "herdr.disposable.prompt": "$" }));
+    w.core.push(rich("box/t2", 502, "bash", { "herdr.tab": "tR2", "herdr.disposable.prompt": "$" }));
     w.core.push(rich("box/t1", 501, "bash", { "herdr.tab": "tR" }));
     w.screens["box/t2"] = "$";
     w.screens["box/t1"] = "$";
@@ -200,7 +198,7 @@ const fresh = [
   ["a child process starts", (w) => { w.children[101] = true; }, "child-processes"],
   ["pgrep stops working", (w) => { w.children[101] = undefined; }, "children-unknown"],
   ["a Core-only pin appears", (w) => { w.core[0].labels["herdr.pinned"] = ""; }, "core-moved"],
-  ["the designation is removed", (w) => { delete w.core[0].labels["herdr.disposable"]; }, "core-moved"],
+  ["the declared prompt is removed", (w) => { delete w.core[0].labels["herdr.disposable.prompt"]; }, "core-moved"],
   ["a foreground job starts", (w) => { w.core[0].foreground = { pid: 900, name: "vim", argv: ["vim"], cwd: "/synthetic" }; }, "core-moved"],
   ["a descendant goes live in Core only", (w) => { w.core.push(rich("t50", 150, "node", {}, { parent: "t1" })); }, "core-moved"],
   ["focus moves to the tab", (w) => { w.focused = { ...w.focused, tab: "tA" }; }, "moved"],
@@ -362,7 +360,7 @@ const duringFinalStateRead = (mutate) => (w, api) => {
 };
 for (const [name, mutate, why] of [
   ["a Core-only pin arrives", (w) => { w.core[0].labels["herdr.pinned"] = ""; }, "core-moved"],
-  ["the designation is removed", (w) => { delete w.core[0].labels["herdr.disposable"]; }, "core-moved"],
+  ["the declared prompt is removed", (w) => { delete w.core[0].labels["herdr.disposable.prompt"]; }, "core-moved"],
   ["a Core-only descendant goes live", (w) => { w.core.push(rich("t50", 150, "node", {}, { parent: "t1" })); }, "core-moved"],
   ["the root gains a foreground job", (w) => { w.core[0].foreground = { pid: 900, name: "vim", argv: ["vim"], cwd: "/synthetic" }; }, "core-moved"],
   ["a child process starts", (w) => { w.children[101] = true; }, "child-processes"],
@@ -475,11 +473,11 @@ test("close aborts when a draft is typed after the second pgrep, and is never re
   const w = designate(world());
   const api = fakeApi(w);
   await run(api, T0, T0 + TH - MAX_GAP_MS, { closeArmed: true });
-  // Three pgreps in an acting pass: the snapshot, the first recheck, the
-  // second recheck. Type a draft right after the last one.
+  // Three pgreps of tA's root in an acting pass: the snapshot, the first
+  // recheck, the second recheck. Type a draft right after the last one.
   let n = 0;
   const realExec = api.exec;
-  api.exec = async (...a) => { const r = await realExec(...a); if (++n === 3) w.screens.t1 += "rm -rf build"; return r; };
+  api.exec = async (...a) => { const r = await realExec(...a); if (a[1][1] === "101" && ++n === 3) w.screens.t1 += "rm -rf build"; return r; };
   const r = await at(api, T0 + TH, { closeArmed: true });
   assert.equal(n, 3, "the close path runs pgrep twice after the snapshot");
   assert.equal(r.action.kind, "close");

@@ -283,3 +283,25 @@ test("check mode is unchanged when props arrive from the host", async () => {
   assert.equal(v.proofPath, undefined, "no paths resolved, so no files touched");
   assert.match(texts(v.render(fakeCx(log))).join("|"), /Check mode/);
 });
+
+test("armed panel lists every counting tab with its countdown and the exception it will meet", async () => {
+  localStorage.m.clear();
+  const v = await fresh({ allowClose: true, autoClose: true, idleHours: 10 });
+  const H = 3600e3;
+  const base = { spaceName: "s", protections: [], reviewOnly: [], kind: "shell", settled: false, closeExempt: null };
+  v.result = { rows: [
+    // Unlabeled, not yet idle long enough to be a candidate: still listed.
+    { ...base, id: "tU", name: "plain", candidate: false, actionable: false, idleMs: 3 * H, countdown: true, closeIdleMs: 3 * H, closeBlockers: ["input-unproven"] },
+    { ...base, id: "tD", name: "due", candidate: true, actionable: true, idleMs: 12 * H, countdown: true, closeIdleMs: 11 * H, closeBlockers: ["input-unproven"], settleInstead: true },
+    { ...base, id: "tB", name: "agent", kind: "agent", candidate: false, actionable: false, idleMs: 2 * H, countdown: true, closeIdleMs: 2 * H, closeBlockers: ["agent"] },
+    { ...base, id: "tP", name: "pin", candidate: true, actionable: false, idleMs: 20 * H, protections: ["pinned"], countdown: false, closeIdleMs: 0, closeBlockers: ["pinned"], closeExempt: "pinned" },
+  ], saved: true };
+  v.busy = false;
+  const all = texts(v.render(fakeCx([]))).join("|");
+  assert.match(all, /3 counting down/);
+  assert.match(all, /countdown 7h 00m, then settle \(input-unproven\)/);
+  assert.match(all, /settle next \(input-unproven\)/);
+  assert.match(all, /countdown 8h 00m, then keep \(agent\)/);
+  assert.match(all, /exempt: pinned/);
+  assert.match(all, /Herdr can't show whether a shell holds a draft/);
+});
