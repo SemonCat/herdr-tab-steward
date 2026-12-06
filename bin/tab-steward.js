@@ -4,6 +4,8 @@
 //   tab-steward run      foreground daemon (for systemd / launchd); SIGTERM stops it
 //   tab-steward once     one pass, then exit (for timers / cron)
 //   tab-steward status   print the last sanitized status JSON
+//   tab-steward check --terminal T --created MS --token X
+//                        read-only same-host recheck of one candidate (for the App panel)
 //
 // Options: --idle-hours N (default 168, 1-720), --interval S (default 60),
 // --state-dir DIR, --hc PATH. Env: TAB_STEWARD_STATE_DIR, TAB_STEWARD_HC.
@@ -11,12 +13,13 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
 import { pass, hasChildren } from "../lib/observer.js";
+import { check } from "../lib/check.js";
 import { Lease, stateDir, ensureDir, readText, writeAtomic } from "../lib/store.js";
 import { idleHoursToMs, maxGapMs } from "../lib/policy.js";
 
-const USAGE = "usage: tab-steward run|once|status [--idle-hours N] [--interval S] [--state-dir DIR] [--hc PATH]";
+const USAGE = "usage: tab-steward run|once|status|check [--idle-hours N] [--interval S] [--state-dir DIR] [--hc PATH] [--terminal T --created MS --token X]";
 
-function main(argv) {
+async function main(argv) {
   let parsed;
   try {
     parsed = parseArgs({
@@ -24,31 +27,26 @@ function main(argv) {
       options: {
         "idle-hours": { type: "string" }, interval: { type: "string" },
         "state-dir": { type: "string" }, hc: { type: "string" }, help: { type: "boolean", short: "h" },
+        terminal: { type: "string" }, created: { type: "string" }, token: { type: "string" },
       },
     });
-  } catch (e) { console.error(`${e.message}\n${USAGE}`); return Promise.resolve(2); }
+  } catch (e) { console.error(`${e.message}\n${USAGE}`); return 2; }
   const { values: o, positionals } = parsed;
   const cmd = positionals[0];
-  if (o.help || !["run", "once", "status"].includes(cmd) || positionals.length > 1) {
+  if (o.help || !["run", "once", "status", "check"].includes(cmd) || positionals.length > 1) {
     console.error(USAGE);
-    return Promise.resolve(o.help ? 0 : 2);
+    return o.help ? 0 : 2;
   }
   const dir = o["state-dir"] ?? stateDir();
   if (cmd === "status") {
     const s = readText(path.join(dir, "status.json"));
-    if (s === null) { console.error("no status yet"); return Promise.resolve(1); }
+    if (s === null) { console.error("no status yet"); return 1; }
     process.stdout.write(s);
-    return Promise.resolve(0);
+    return 0;
   }
   const intervalS = Number(o.interval ?? 60);
-  if (!Number.isFinite(intervalS) || intervalS < 5 || intervalS > 3600) { console.error("--interval must be 5-3600 seconds"); return Promise.resolve(2); }
+  if (!Number.isFinite(intervalS) || intervalS < 5 || intervalS > 3600) { console.error("--interval must be 5-3600 seconds"); return 2; }
   const intervalMs = intervalS * 1000;
-  // A per-host salt, kept with the state so screen hashes survive restarts
-  // but can't be matched against text outside this machine.
-  ensureDir(dir);
-  const saltFile = path.join(dir, "salt");
-  let salt = readText(saltFile)?.trim();
-  if (!salt) { salt = randomBytes(16).toString("hex"); writeAtomic(saltFile, salt); }
   const cfg = {
     dir,
     command: [o.hc ?? process.env.TAB_STEWARD_HC ?? "hc", "connect"],
@@ -57,32 +55,69 @@ function main(argv) {
     clock: Date.now,
     log: (l) => console.error(`tab-steward: ${l}`),
     hasChildren: (pid) => hasChildren(pid),
-    hashScreen: (text) => createHash("sha256").update(salt).update(text).digest("hex").slice(0, 32),
   };
+
+  if (cmd === "check") {
+    const created = Number(o.created);
+    if (!o.terminal || o.terminal.includes("/") || !Number.isInteger(created) || !o.token) { console.error(USAGE); return 2; }
+    const salt = readText(path.join(dir, "salt"))?.trim();
+    let r;
+    if (!salt) r = { ok: false, reasons: ["no-observer"], terminal: o.terminal, created_ms: created };
+    else {
+      cfg.hashScreen = (text) => createHash("sha256").update(salt).update(text).digest("hex").slice(0, 32);
+      r = await check(cfg, { terminal: o.terminal, created, token: o.token });
+    }
+    process.stdout.write(JSON.stringify(r) + "\n");
+    return r.ok ? 0 : 1;
+  }
+
+  ensureDir(dir);
   const lease = new Lease(dir, { ttlMs: maxGapMs(intervalMs) });
+  if (!lease.acquire()) { cfg.log("another observer holds the lease; not observing"); return 3; }
+  // A per-host salt, kept with the state so screen hashes survive restarts
+  // but can't be matched against text outside this machine.
+  const saltFile = path.join(dir, "salt");
+  let salt = readText(saltFile)?.trim();
+  if (!salt) { salt = randomBytes(16).toString("hex"); writeAtomic(saltFile, salt); }
+  cfg.hashScreen = (text) => createHash("sha256").update(salt).update(text).digest("hex").slice(0, 32);
   cfg.stillOwner = () => lease.acquire();
 
   const once = async () => {
     if (!lease.acquire()) { cfg.log("another observer holds the lease; not observing"); return 3; }
     const st = await pass(cfg);
+    if (st.reason === "lease-lost") { cfg.log("lease lost during the pass; nothing more written"); return 3; }
     const c = st.counts;
+    const archived = st.actions.filter((a) => a.outcome.startsWith("archived")).length;
     cfg.log(st.ok
-      ? `${c.terminals} terminals (${c.live} live, ${c.finished} finished, ${c.remote} remote) · ${c.candidates} candidates · ${c.expiring} expiring · ${st.actions.filter((a) => a.outcome === "removed").length} removed`
+      ? `${c.terminals} terminals (${c.live} live, ${c.pending} pending, ${c.finished} finished, ${c.remote} remote) · ${c.candidates} candidates · ${archived} archived`
       : `pass failed (${st.reason}); clocks restart`);
     return st.ok ? 0 : 1;
   };
 
-  if (cmd === "once") return once().finally(() => lease.release());
+  if (cmd === "once") {
+    try { return await once(); } finally { lease.release(); }
+  }
 
+  // run: a stop request waits for the pass in flight before the lease is released.
   return new Promise((resolve) => {
     let stop = false;
     let timer = null;
-    const finish = () => { stop = true; if (timer) clearTimeout(timer); lease.release(); resolve(0); };
+    let inflight = null;
+    const finish = async () => {
+      if (stop) return;
+      stop = true;
+      if (timer) clearTimeout(timer);
+      try { await inflight; } catch { /* already logged */ }
+      lease.release();
+      resolve(0);
+    };
     process.on("SIGTERM", finish);
     process.on("SIGINT", finish);
     const loop = async () => {
       if (stop) return;
-      try { await once(); } catch (e) { cfg.log(`pass error: ${e.message}`); }
+      inflight = once().catch((e) => { cfg.log(`pass error: ${e.message}`); });
+      await inflight;
+      inflight = null;
       if (!stop) timer = setTimeout(loop, intervalMs);
     };
     loop();

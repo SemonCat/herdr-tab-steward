@@ -1,6 +1,6 @@
 {
   "title": "Tab Steward",
-  "description": "Status panel for the headless Tab Steward observer on each host: idle candidates, blockers and finished-terminal expiry. May settle (hide, still running) one idle plain-shell tab per minute when the host attestation and the App agree. Never closes a tab or kills a terminal.",
+  "description": "Status panel for the headless Tab Steward observer on each host: idle candidates, blockers and local archives of finished terminals. May settle (hide, still running) one idle plain-shell tab per minute when the host attestation, a fresh host check and the App all agree. Never closes, kills or removes anything.",
   "place": "right",
   "size": 300
 }

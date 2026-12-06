@@ -28,7 +28,7 @@ async function runFor(cfg, clock, minutes) {
 
 const methods = (sb) => sb.calls().map((c) => c.method);
 
-test("no-App Linux host: live shells are candidates only; finished terminals expire after archive", async () => {
+test("no-App Linux host: live shells are candidates only; finished terminals are archived once, never removed", async () => {
   const sb = sandbox({
     terminals: [
       shell("t1", 101),
@@ -36,6 +36,8 @@ test("no-App Linux host: live shells are candidates only; finished terminals exp
       finished("t3", 103),
       shell("t4", 104, { parent: "t3" }), // keeps its finished parent t3
       finished("t5", 105, { labels: { "herdr.tab": "x" } }), // placed by some App
+      finished("t6", 106, { labels: { "herdr.disposable": "0" } }), // explicit legacy opt-out
+      finished("t7", 107, { screen: "inexact" }), // history may be missing
     ],
     docs: {},
   });
@@ -48,28 +50,77 @@ test("no-App Linux host: live shells are candidates only; finished terminals exp
     assert.equal(first.counts.candidates, 0);
 
     clock.now += MIN;
-    const st = await runFor(cfg, clock, 11);
+    let st = await runFor(cfg, clock, 11);
     const c1 = st.candidates.find((c) => c.terminal === "t1");
     assert.ok(c1, "t1 idle past the threshold is a candidate");
     assert.equal(c1.terminal_ok, true);
     assert.equal(c1.settle, false);
     assert.deepEqual(c1.blockers, ["no-app-tab"]);
     assert.equal(c1.input, "unknown");
-    const removed = st.actions.filter((a) => a.outcome === "removed").map((a) => a.terminal);
-    const w = sb.read();
-    assert.ok(!w.terminals.some((t) => t.address === "t2"), "t2 removed");
-    assert.ok(w.terminals.some((t) => t.address === "t3"), "parent t3 kept");
-    assert.ok(w.terminals.some((t) => t.address === "t5"), "App-labeled t5 kept");
-    assert.ok(w.terminals.some((t) => t.address === "t1"), "live t1 untouched");
-    assert.ok(removed.length <= 1);
-    const archive = path.join(sb.stateDir, "archive", "core-synthetic", "t2-1102.json");
-    const rec = JSON.parse(fs.readFileSync(archive, "utf8"));
+    assert.deepEqual(st.archive, { total: 2, incomplete: 1 });
+    assert.equal(st.capabilities.finished_removal, false);
+    assert.equal(sb.read().terminals.length, 7, "every Core record is still there");
+    const dir = path.join(sb.stateDir, "archive", "core-synthetic");
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["t2-1102.json", "t7-1107.json"]);
+    const rec = JSON.parse(fs.readFileSync(path.join(dir, "t2-1102.json"), "utf8"));
     assert.equal(rec.terminal.address, "t2");
-    assert.equal(typeof rec.history.text, "string");
-    assert.equal(fs.statSync(archive).mode & 0o777, 0o600);
-    const rms = sb.calls().filter((c) => c.method === "terminal.rm").map((c) => c.params.terminal);
-    assert.deepEqual(rms, ["t2"]);
+    assert.equal(rec.capture.complete, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "t7-1107.json"), "utf8")).capture.complete, false);
+    assert.equal(fs.statSync(path.join(dir, "t2-1102.json")).mode & 0o777, 0o600);
+
+    // Once per incarnation: the first capture is immutable, even after a state reset.
+    const before = fs.readFileSync(path.join(dir, "t2-1102.json"), "utf8");
+    const reads = () => sb.calls().filter((c) => c.method === "terminal.read" && c.params.terminal === "t2").length;
+    const n = reads();
+    fs.rmSync(path.join(sb.stateDir, "state.json"));
+    st = await runFor(cfg, clock, 12);
+    assert.equal(reads(), n, "never captured again");
+    assert.equal(fs.readFileSync(path.join(dir, "t2-1102.json"), "utf8"), before);
+    assert.deepEqual(st.archive, { total: 2, incomplete: 1 });
+    assert.ok(!methods(sb).includes("terminal.rm"));
     assert.ok(!methods(sb).includes("terminal.kill"));
+  } finally { sb.cleanup(); }
+});
+
+test("a just-started shell without pid/foreground is pending: tracked, blocked, and only its own clock restarts", async () => {
+  const sb = sandbox({
+    terminals: [shell("t1", 101), shell("t2", 102), shell("t3", 103)],
+    docs: { "herdr-app": appDoc([{ id: "s", tabs: [{ id: "a", terminals: ["t1"] }, { id: "b", terminals: ["t2"] }, { id: "c", terminals: ["t3"] }] }]) },
+  });
+  try {
+    const clock = { now: T0 };
+    const cfg = config(sb, clock);
+    await runFor(cfg, clock, 8);
+    sb.update((w) => {
+      w.terminals[1].foreground = null; // holder recovering: pid known, foreground not yet
+      w.terminals.push(shell("t9", 109, { pid: null, foreground: null })); // brand new
+    });
+    clock.now += MIN;
+    let st = await pass(cfg);
+    assert.equal(st.ok, true);
+    assert.equal(st.counts.pending, 2);
+    clock.now += MIN;
+    st = await runFor(cfg, clock, 2);
+    const by = Object.fromEntries(st.candidates.map((c) => [c.terminal, c]));
+    assert.ok(by.t1 && by.t3, "the other clocks continued");
+    assert.ok(!by.t2 && !by.t9, "pending rows never accrue idle time");
+    // Malformed required fields still fail the whole pass closed.
+    sb.update((w) => { w.terminals.push({ ...shell("t8", 108), created_ms: "soon" }); });
+    clock.now += MIN;
+    st = await pass(cfg);
+    assert.equal(st.ok, false);
+    assert.equal(st.reason, "unknown-schema");
+  } finally { sb.cleanup(); }
+});
+
+test("a lost lease stops the pass before any write", async () => {
+  const sb = sandbox({ terminals: [shell("t1", 101)], docs: {} });
+  try {
+    const clock = { now: T0 };
+    const st = await pass(config(sb, clock, { stillOwner: () => false }));
+    assert.equal(st.reason, "lease-lost");
+    assert.ok(!fs.existsSync(path.join(sb.stateDir, "state.json")));
+    assert.ok(!fs.existsSync(path.join(sb.stateDir, "status.json")));
   } finally { sb.cleanup(); }
 });
 
@@ -79,10 +130,11 @@ test("App topology: pin, last tab, multi-pane and agents block; a plain shell in
       shell("t1", 101), shell("t2", 102, { labels: { "herdr.pinned": "" } }), shell("t3", 103), shell("t4", 104),
       shell("t5", 105), shell("t6", 106, { status: { state: "idle" }, reported: true }),
       shell("t7", 107, { foreground: { pid: 999, name: "vim", argv: ["vim"], cwd: "/synthetic" } }),
+      shell("t8", 108, { labels: { "herdr.disposable": "no" } }),
     ],
     docs: {
       "herdr-app": appDoc([
-        { id: "s1", tabs: [{ id: "a", terminals: ["t1"] }, { id: "b", terminals: ["t2"] }, { id: "c", terminals: ["t3", "t4"] }, { id: "d", terminals: ["t6"] }, { id: "e", terminals: ["t7"] }] },
+        { id: "s1", tabs: [{ id: "a", terminals: ["t1"] }, { id: "b", terminals: ["t2"] }, { id: "c", terminals: ["t3", "t4"] }, { id: "d", terminals: ["t6"] }, { id: "e", terminals: ["t7"] }, { id: "g", terminals: ["t8"] }] },
         { id: "s2", tabs: [{ id: "f", terminals: ["t5"] }] },
       ]),
     },
@@ -99,7 +151,8 @@ test("App topology: pin, last tab, multi-pane and agents block; a plain shell in
     assert.ok(by.t5.blockers.includes("last-tab"));
     assert.ok(by.t6.blockers.includes("agent"));
     assert.ok(by.t7.blockers.includes("process") && by.t7.blockers.includes("not-shell"));
-    for (const k of ["t2", "t3", "t4", "t5", "t6", "t7"]) assert.equal(by[k].settle, false, k);
+    assert.ok(by.t8.blockers.includes("opted-out"));
+    for (const k of ["t2", "t3", "t4", "t5", "t6", "t7", "t8"]) assert.equal(by[k].settle, false, k);
     assert.equal(st.counts.settleable, 1);
     assert.ok(!methods(sb).includes("terminal.kill"));
     assert.ok(!methods(sb).includes("terminal.rm"));
@@ -194,6 +247,7 @@ test("read failures and unknown schema: no candidates, no removal, every clock r
     ["bad-hello", (w) => { w.mode = "bad-hello"; }],
     ["hang", (w) => { w.mode = "hang"; }],
     ["unknown-row", (w) => { w.terminals.push({ address: "t8", state: "mystery" }); }],
+    ["missing-created", (w) => { w.terminals.push({ ...w.terminals[0], address: "t8", created_ms: undefined }); }],
   ]) {
     const sb = sandbox({ terminals: [shell("t1", 101), finished("t2", 102)], docs: {} });
     try {
@@ -205,7 +259,7 @@ test("read failures and unknown schema: no candidates, no removal, every clock r
       const st = await pass(cfg);
       assert.equal(st.ok, false, name);
       assert.deepEqual(st.candidates, [], name);
-      sb.update((w) => { delete w.mode; w.terminals = w.terminals.filter((t) => t.state !== "mystery"); });
+      sb.update((w) => { delete w.mode; w.terminals = w.terminals.filter((t) => t.address !== "t8"); });
       clock.now += MIN;
       const after = await pass(cfg);
       assert.equal(after.ok, true, name);
@@ -228,7 +282,7 @@ test("an unreadable App document blocks settle and removal", async () => {
   } finally { sb.cleanup(); }
 });
 
-test("a finished terminal referenced by a saved App tab is never removed", async () => {
+test("a finished terminal referenced by a saved App tab is never archived or removed", async () => {
   const sb = sandbox({
     terminals: [finished("t2", 102)],
     docs: { "herdr-app": appDoc([{ id: "s", tabs: [{ id: "a", terminals: ["t2"] }] }]) },
@@ -236,7 +290,8 @@ test("a finished terminal referenced by a saved App tab is never removed", async
   try {
     const clock = { now: T0 };
     const st = await runFor(config(sb, clock), clock, 12);
-    assert.equal(st.counts.expiring, 0);
+    assert.equal(st.counts.archivable, 0);
+    assert.equal(st.archive.total, 0);
     assert.ok(!methods(sb).includes("terminal.rm"));
   } finally { sb.cleanup(); }
 });

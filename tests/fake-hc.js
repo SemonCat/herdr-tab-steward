@@ -2,7 +2,8 @@
 // An isolated `hc connect` analogue: line-delimited JSON-RPC on stdin/stdout,
 // answering from a world file (FAKE_HC_WORLD) and appending every call to
 // FAKE_HC_LOG. It never touches a real herdr-core. All data is synthetic.
-// The world may set "mode" to misbehave: "garbage", "hang", "bad-hello", "exit".
+// The world may set "mode" to misbehave: "garbage", "hang", "bad-hello", "exit";
+// "delayMs" slows every answer.
 import fs from "node:fs";
 import readline from "node:readline";
 
@@ -16,6 +17,12 @@ const err = (id, kind) => out({ jsonrpc: "2.0", id, error: { code: -32000, messa
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
+  const w0 = load();
+  if (w0.delayMs) setTimeout(() => handle(line), w0.delayMs);
+  else handle(line);
+});
+
+function handle(line) {
   const m = JSON.parse(line);
   const w = load();
   log({ method: m.method, params: m.params });
@@ -60,4 +67,4 @@ rl.on("line", (line) => {
     default:
       return out({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } });
   }
-});
+}

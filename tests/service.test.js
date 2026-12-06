@@ -10,16 +10,15 @@ import { FAKE_HC, shell, sandbox } from "./fixtures.js";
 
 const BIN = new URL("../bin/tab-steward.js", import.meta.url).pathname;
 
-test("the client can't call terminal.kill or any unlisted mutation", async () => {
-  assert.ok(!ALLOWED.has("terminal.kill"));
+test("the client can't call terminal.kill, terminal.rm or any other mutation", async () => {
+  assert.ok(!ALLOWED.has("terminal.kill") && !ALLOWED.has("terminal.rm"));
   const sb = sandbox({ terminals: [shell("t1", 101)] });
   const c = new CoreClient([process.execPath, FAKE_HC], { env: { ...process.env, ...sb.env } });
   try {
     await c.hello();
-    for (const m of ["terminal.kill", "terminal.send", "terminal.keys", "doc.set", "terminal.label", "machine.exec"])
+    for (const m of ["terminal.kill", "terminal.rm", "terminal.send", "terminal.keys", "doc.set", "terminal.label", "machine.exec"])
       await assert.rejects(c.call(m, { terminal: "t1" }), (e) => e.kind === "forbidden");
-    await assert.rejects(c.call("terminal.rm", { terminal: "t1" }), (e) => e.kind === "live");
-    assert.ok(!sb.calls().some((x) => x.method === "terminal.kill"));
+    assert.ok(!sb.calls().some((x) => x.method === "terminal.kill" || x.method === "terminal.rm"));
   } finally { c.close(); sb.cleanup(); }
 });
 
@@ -69,6 +68,7 @@ test("CLI once: one pass, status written, second observer refused while the leas
     assert.equal(st.ok, true);
     assert.equal(st.threshold_ms, 168 * 3600_000);
     assert.equal(st.capabilities.live_close, false);
+    assert.equal(st.capabilities.finished_removal, false);
     const s = spawnSync(process.execPath, [BIN, "status", "--state-dir", sb.stateDir], { encoding: "utf8" });
     assert.equal(JSON.parse(s.stdout).ok, true);
     fs.writeFileSync(path.join(sb.stateDir, "lease.json"), JSON.stringify({ token: "other", pid: process.pid, host: "elsewhere", expiresMs: Date.now() + 60_000 }));
@@ -89,5 +89,20 @@ test("CLI run: a foreground daemon that observes and stops cleanly on SIGTERM", 
     const code = await new Promise((r) => { p.on("exit", (c) => r(c)); p.kill("SIGTERM"); });
     assert.equal(code, 0);
     assert.equal(fs.existsSync(path.join(sb.stateDir, "lease.json")), false, "lease released");
+  } finally { sb.cleanup(); }
+});
+
+test("CLI run: SIGTERM during a pass waits for it to finish before releasing the lease", async () => {
+  const sb = sandbox({ terminals: [shell("t1", 101)], docs: {}, delayMs: 150 });
+  try {
+    const p = spawn(process.execPath, [BIN, "run", "--state-dir", sb.stateDir, "--hc", FAKE_HC], { env: { ...process.env, ...sb.env }, stdio: "ignore" });
+    const lease = path.join(sb.stateDir, "lease.json");
+    for (let i = 0; i < 100 && !fs.existsSync(lease); i++) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 100)); // mid-pass: hello is still being answered
+    assert.ok(!fs.existsSync(path.join(sb.stateDir, "status.json")));
+    const code = await new Promise((r) => { p.on("exit", (c) => r(c)); p.kill("SIGTERM"); });
+    assert.equal(code, 0);
+    assert.ok(fs.existsSync(path.join(sb.stateDir, "status.json")), "the pass in flight completed");
+    assert.equal(fs.existsSync(lease), false);
   } finally { sb.cleanup(); }
 });

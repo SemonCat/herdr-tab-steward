@@ -1,13 +1,16 @@
 // Tab Steward panel logic, free of UI so it can be tested. The headless
 // observer (bin/tab-steward.js) does all observing and keeps the clocks; this
 // panel only reads its sanitized status and, at most once a minute, settles
-// one tab (hides it; it keeps running) when the App freshly agrees with the
-// host's attestation. It never closes a tab and never kills a terminal.
+// one tab (hides it; it keeps running) when the host's fresh `check` and the
+// App both agree with the attestation. It never closes a tab and never kills
+// a terminal.
 
 export const SCAN_MS = 60_000;
 export const HOUR = 3600_000;
 const STATUS_SH = 'cat "${TAB_STEWARD_STATE_DIR:-$HOME/.local/state/tab-steward}/status.json" && date +%s';
 const SLACK_MS = 60_000;
+// The host-side recheck, through the standard launcher the install provides.
+const CHECK_SH = 'exec "${TAB_STEWARD_BIN:-$HOME/.local/bin/tab-steward}" check "$@"';
 
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const hasPin = (labels) => isObj(labels) && Object.prototype.hasOwnProperty.call(labels, "herdr.pinned");
@@ -32,7 +35,7 @@ export async function readStatus(api, machine) {
   const lines = out.trim().split("\n");
   const secs = Number(lines.pop());
   const status = parse(lines.join("\n"));
-  if (!Number.isFinite(secs) || !isObj(status) || status.kind !== "tab-steward-status" || status.schema !== 1) return { error: "unknown-status" };
+  if (!Number.isFinite(secs) || !isObj(status) || status.kind !== "tab-steward-status" || status.schema !== 2) return { error: "unknown-status" };
   return { status, hostNowMs: secs * 1000 };
 }
 
@@ -46,6 +49,17 @@ export function staleness(read) {
   if (age < -SLACK_MS || age > 2 * s.interval_ms + SLACK_MS) return "stale";
   if (!Array.isArray(s.candidates)) return "unknown-status";
   return null;
+}
+
+// The final App read: synchronous when the host API answers synchronously,
+// so nothing can run between it and the command.
+export function readAppNow(api) {
+  const out = {};
+  for (const k of ["spaces", "panes", "agents", "terminals", "focused"]) {
+    try { out[k] = api[k](); } catch { out[k] = null; }
+    if (out[k] && typeof out[k].then === "function") return null; // async API: refuse rather than act after an await
+  }
+  return out;
 }
 
 export async function readApp(api) {
@@ -76,6 +90,7 @@ export function appView(app, tabId, address) {
 export function appBlockers(app, address) {
   const b = [];
   for (const k of ["spaces", "panes", "agents", "terminals"]) if (!Array.isArray(app[k])) return { tab: null, blockers: [`app-${k}-unknown`] };
+  if (!isObj(app.focused)) return { tab: null, blockers: ["focus-unknown"] };
   const mine = app.panes.filter((p) => p?.terminal === address);
   if (mine.length !== 1) return { tab: null, blockers: [mine.length ? "multi-tab" : "no-app-tab"] };
   const tabId = mine[0].tab;
@@ -85,7 +100,7 @@ export function appBlockers(app, address) {
   if (app.panes.filter((p) => p?.tab === tabId).length !== 1 || (Number.isInteger(tab.panes) && tab.panes !== 1)) b.push("multi-pane");
   if (tab.settled) b.push("settled");
   if (tab.active) b.push("active");
-  if (app.focused && (app.focused.tab === tabId || app.focused.terminal === address)) b.push("focused");
+  if (app.focused.tab === tabId || app.focused.terminal === address) b.push("focused");
   if (!space.tabs.some((t) => t?.id !== tabId && !t?.settled)) b.push("last-tab");
   if (app.agents.some((g) => g?.address === address || g?.tab === tabId)) b.push("agent");
   if (app.agents.some((g) => g?.pinned && (g.address === address || g.tab === tabId))) b.push("pinned");
@@ -109,6 +124,26 @@ export async function coreMatches(api, address, cand) {
   return null;
 }
 
+// Runs `tab-steward check` on the candidate's own host. null means it agrees.
+export async function hostCheck(api, machine, cand) {
+  const args = ["exec", ...(machine ? ["--on", machine] : []), "--timeout", "30", "--", "sh", "-c", CHECK_SH, "sh",
+    "--terminal", cand.terminal, "--created", String(cand.created_ms), "--token", String(cand.token)];
+  const r = await safe(() => api.hc(args));
+  if (!r || typeof r.stdout !== "string") return "check-unavailable";
+  let text = r.stdout;
+  const wrapped = parse(text.trim());
+  if (isObj(wrapped) && typeof wrapped.stdout === "string" && !("reasons" in wrapped)) text = b64(wrapped.stdout);
+  const v = parse(text.trim());
+  if (!isObj(v) || !Array.isArray(v.reasons)) return "check-unavailable";
+  if (v.terminal !== cand.terminal || v.created_ms !== cand.created_ms) return "check-mismatch";
+  if (v.ok !== true || v.reasons.length || r.code !== 0) return `host:${v.reasons[0] ?? "refused"}`;
+  if (v.tab !== cand.tab || v.space !== cand.space) return "host:tab-changed";
+  return null;
+}
+
+// The App's tab id in the host's terms: a remote tab may carry `machine/`.
+const hostTab = (machine, tab) => (machine && typeof tab === "string" && tab.startsWith(`${machine}/`) ? tab.slice(machine.length + 1) : tab);
+
 // One panel pass. hosts: [{machine: null|name}]. memory: {backoff: Map}.
 // Returns {hosts: [...], rows: [...], action}.
 export async function scan(api, { memory, now = Date.now() }) {
@@ -125,10 +160,13 @@ export async function scan(api, { memory, now = Date.now() }) {
       if (!isObj(c) || typeof c.terminal !== "string" || c.terminal.includes("/")) continue;
       const address = h.machine ? `${h.machine}/${c.terminal}` : c.terminal;
       const { tab, blockers: ab } = appBlockers(app0, address);
-      const blockers = [...(Array.isArray(c.blockers) ? c.blockers.filter((x) => !(h.machine && ["no-app-tab", "app-unknown", "last-tab", "multi-pane", "multi-tab"].includes(x))) : ["unknown"]), ...ab];
-      if (!h.machine && c.tab !== tab) blockers.push("host-tab-mismatch");
+      // Every host blocker counts, local or remote, and both sides must name the same tab.
+      const blockers = [...(Array.isArray(c.blockers) ? c.blockers : ["unknown"]), ...ab];
+      if (c.settle !== true && !blockers.length) blockers.push("not-settleable");
+      if (tab && hostTab(h.machine, tab) !== c.tab) blockers.push("host-tab-mismatch");
       if (h.stale) blockers.push(h.stale);
-      rows.push({ host: h, cand: c, address, tab, idleMs: Number(c.idle_ms) || 0, blockers: [...new Set(blockers)], ready: c.terminal_ok === true && blockers.length === 0 && !h.stale });
+      const ready = c.terminal_ok === true && c.settle === true && blockers.length === 0;
+      rows.push({ host: h, cand: c, address, tab, idleMs: Number(c.idle_ms) || 0, blockers: [...new Set(blockers)], ready });
     }
   }
   rows.sort((a, b) => b.idleMs - a.idleMs || (a.address < b.address ? -1 : 1));
@@ -139,10 +177,13 @@ export async function scan(api, { memory, now = Date.now() }) {
     if (!r.ready) continue;
     const bo = memory.backoff.get(r.address);
     if (bo && tick < bo.until) continue;
-    // Fresh again, right before acting: Core identity and activity, then the App.
-    const why = await coreMatches(api, r.address, r.cand);
+    // Fresh again, right before acting: Core identity and activity, the
+    // host's own recheck (children, screen, topology), then the App, read
+    // last and synchronously.
+    const why = (await coreMatches(api, r.address, r.cand)) ?? (await hostCheck(api, r.host.machine, r.cand));
     if (why) { r.blockers.push(why); r.ready = false; continue; }
-    const app1 = await readApp(api);
+    const app1 = readAppNow(api);
+    if (!app1) { r.blockers.push("app-async"); r.ready = false; continue; }
     const again = appBlockers(app1, r.address);
     if (again.tab !== r.tab || again.blockers.length || appView(app1, r.tab, r.address) !== appView(app0, r.tab, r.address)) {
       r.blockers.push("app-changed"); r.ready = false; continue;

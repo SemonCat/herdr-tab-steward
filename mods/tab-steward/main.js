@@ -42,7 +42,7 @@ export default class TabSteward extends View {
     const c = s?.counts;
     const text = !s ? `${name}: no observer (${h.stale})`
       : h.stale ? `${name}: ${h.stale} · read-only`
-      : `${name}: ${c.live} live · ${c.candidates} idle ≥ ${Math.round(s.threshold_ms / HOUR)}h · ${s.removed_total} finished removed`;
+      : `${name}: ${c.live} live · ${c.candidates} idle ≥ ${Math.round(s.threshold_ms / HOUR)}h · ${s.archive.total} finished archived (${s.archive.incomplete} partial)`;
     return div().text_color(h.stale ? t.blocked : t.muted).text_size(11).child(text);
   }
 
@@ -66,7 +66,7 @@ export default class TabSteward extends View {
     return v_flex().id("root").size_full().bg(t.surface).p(8).gap(6).text_size(12)
       .child(div().font_semibold().text_color(t.foreground).child("Tab Steward"))
       .child(div().text_color(t.dim).text_size(11)
-        .child("A headless observer on each host keeps the idle clocks. Live terminals are never closed: herdr-core can't show input state or close conditionally. Idle plain shells may be settled (hidden, still running)."))
+        .child("A headless observer on each host keeps the idle clocks. Nothing is closed or removed: herdr-core can't show input state, close conditionally or remove safely. Idle plain shells may be settled (hidden, still running) after a fresh host check."))
       .when(!!status, (el) => el.child(div().text_color(t.muted).child(status)))
       .children((res?.hosts ?? []).map((h) => this.hostLine(h, t)))
       .when(!!this.note, (el) => el.child(div().text_color(t.accent).text_size(11).child(this.note)))
